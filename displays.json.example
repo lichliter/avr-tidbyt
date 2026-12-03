@@ -1,0 +1,53 @@
+{
+  "displays": [
+    {
+      "id": "living-room",
+      "pollMs": 4000,
+      "timeoutMs": 5000,
+      "tidbyt": {
+        "deviceIdEnv": "TIDBYT_DEVICE_ID",
+        "tokenEnv": "TIDBYT_API_TOKEN",
+        "installationId": "yamahaavr",
+        "background": "true"
+      },
+      "priority": {
+        "nowPlaying": ["appletv", "sonos", "yamaha"],
+        "label": ["appletv", "sonos", "yamaha"],
+        "video": ["lg"],
+        "audioCodec": ["yamaha", "sonos", "appletv"],
+        "sampleRate": ["yamaha", "sonos", "appletv"],
+        "bitDepth": ["yamaha", "sonos", "appletv"],
+        "bitrate": ["yamaha", "sonos"]
+      },
+      "sources": [
+        { "type": "yamaha", "host": "yamaha.local" },
+        {
+          "type": "lg",
+          "host": "lg-tv.local",
+          "clientKeyEnv": "LG_CLIENT_KEY",
+          "certFingerprintEnv": "LG_TV_CERT_FINGERPRINT",
+          "whenInputs": ["hdmi*", "tv"]
+        },
+        {
+          "type": "appletv",
+          "host": "apple-tv.local",
+          "airplayCredentialsEnv": "APPLE_TV_AIRPLAY_CREDENTIALS",
+          "companionCredentialsEnv": "APPLE_TV_COMPANION_CREDENTIALS",
+          "whenInputs": ["hdmi1"]
+        },
+        { "type": "sonos", "host": "192.168.1.52", "whenInputs": ["audio3"] }
+      ]
+    },
+    {
+      "id": "bedroom",
+      "tidbyt": {
+        "deviceIdEnv": "TIDBYT_DEVICE_ID_BEDROOM",
+        "tokenEnv": "TIDBYT_API_TOKEN_BEDROOM",
+        "installationId": "bedroom"
+      },
+      "sources": [
+        { "type": "sonos", "host": "192.168.1.60" }
+      ]
+    }
+  ]
+}

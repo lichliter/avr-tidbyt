@@ -1,0 +1,27 @@
+[Unit]
+Description=Home A/V status display for Tidbyt and Tronbyt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=avr-tidbyt
+WorkingDirectory=/opt/avr-tidbyt
+ExecStart=/usr/bin/env node --env-file=.env avr-tidbyt.mjs start
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

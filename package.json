@@ -1,0 +1,24 @@
+{
+  "name": "avr-tidbyt",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.9"
+  },
+  "scripts": {
+    "test": "node --test avr-tidbyt.test.mjs",
+    "probe": "node --env-file-if-exists=.env avr-tidbyt.mjs probe",
+    "pair-lg": "node --env-file-if-exists=.env avr-tidbyt.mjs pair-lg",
+    "pair-atv": "node --env-file-if-exists=.env avr-tidbyt.mjs pair-atv",
+    "pin-lg-cert": "node --env-file-if-exists=.env avr-tidbyt.mjs pin-lg-cert",
+    "preview": "node --env-file-if-exists=.env avr-tidbyt.mjs preview",
+    "push": "node --env-file-if-exists=.env avr-tidbyt.mjs push",
+    "watch": "node --env-file-if-exists=.env avr-tidbyt.mjs watch",
+    "start": "node --env-file-if-exists=.env avr-tidbyt.mjs start"
+  },
+  "dependencies": {
+    "sharp": "0.35.6",
+    "ws": "^8.18.0"
+  }
+}

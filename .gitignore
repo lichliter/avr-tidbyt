@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+displays.json
+node_modules/
+.venv/
+__pycache__/
+frame.webp
+._*
+.DS_Store
