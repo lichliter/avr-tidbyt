@@ -1,4 +1,4 @@
-import { cancelBody, readBoundedBody, readBoundedJson } from './bounded-body.mjs';
+import { cancelBody, readBoundedBody, readBoundedJson } from '../http.mjs';
 
 const ALLOWED_APPLE_MUSIC_HOST = 'music.apple.com';
 const DEFAULT_MAX_ENTRIES = 200;

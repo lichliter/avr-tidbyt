@@ -107,3 +107,25 @@ export async function readBoundedJson(response, maxBytes) {
   if (!text) throw new SyntaxError('Unexpected end of JSON input');
   return JSON.parse(text);
 }
+
+export function annotateNetError(error, label) {
+  const message = error?.message || '';
+  const timedOut = error?.name === 'TimeoutError'
+    || error?.name === 'AbortError'
+    || /aborted due to timeout/i.test(message);
+  if (timedOut) return new Error(`${label} timed out`);
+  return new Error(`${label} failed: ${message || 'request failed'}`);
+}
+
+export function requestSignal(timeout, signal) {
+  const timeoutSignal = AbortSignal.timeout(timeout);
+  return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+}
+
+export function redact(text, secrets) {
+  let out = String(text || '');
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join('[redacted]');
+  }
+  return out;
+}

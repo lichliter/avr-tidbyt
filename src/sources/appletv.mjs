@@ -80,7 +80,7 @@ function assertHost(host) {
 
 export function resolvePythonBin(override = process.env.APPLE_TV_PYTHON) {
   if (override && String(override).trim()) return String(override).trim();
-  const venvPython = path.join(MODULE_DIR, '.venv', 'bin', 'python3');
+  const venvPython = path.resolve(MODULE_DIR, '../../.venv', 'bin', 'python3');
   if (existsSync(venvPython)) return venvPython;
   return 'python3';
 }

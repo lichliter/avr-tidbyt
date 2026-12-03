@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { cancelBody, readBoundedBody } from './bounded-body.mjs';
+import { cancelBody, readBoundedBody } from '../http.mjs';
 
 const MAX_ZONE_DEPTH = 16;
 const IDLE_TRANSPORT = new Set(['PAUSED_PLAYBACK', 'STOPPED', 'NO_MEDIA_PRESENT']);

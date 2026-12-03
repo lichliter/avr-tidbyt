@@ -7,7 +7,7 @@
     "node": ">=22.9"
   },
   "scripts": {
-    "test": "node --test avr-tidbyt.test.mjs",
+    "test": "node --test tests/avr-tidbyt.test.mjs",
     "probe": "node --env-file-if-exists=.env avr-tidbyt.mjs probe",
     "pair-lg": "node --env-file-if-exists=.env avr-tidbyt.mjs pair-lg",
     "pair-atv": "node --env-file-if-exists=.env avr-tidbyt.mjs pair-atv",

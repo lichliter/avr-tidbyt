@@ -16,7 +16,7 @@ cd avr-tidbyt
 node -v
 python3 --version
 npm ci
-cp .env.example .env
+cp examples/.env.example .env
 chmod 600 .env
 ```
 
@@ -45,7 +45,7 @@ npm run preview
 npm run preview -- frame.webp
 ```
 
-More than one entry in `displays.json` requires `--display`. These ids match [displays.json.example](displays.json.example):
+More than one entry in `displays.json` requires `--display`. These ids match [displays.json.example](../examples/displays.json.example):
 
 ```bash
 npm run preview -- --display living-room
@@ -70,9 +70,9 @@ npm run preview -- --display bedroom bedroom.webp
 
 ## Displays & Modular Sources
 
-`yamaha`, `lg`, `appletv`, and `sonos` are uniform sources ([sources.mjs](sources.mjs)). Each publishes a normalized observation. An Apple Health–style resolver dedupes those observations and picks one value per field (now playing, input label, video badge, codec, sample rate, bit depth, bitrate) using a fixed priority, then [frame.mjs](frame.mjs) renders that single state. Yamaha wins codec and rate when it has them, and Sonos can still fill in a missing bit depth. Apple TV wins the label and title on a shared input. LG supplies `DV` / `HDR` / `SDR`.
+`yamaha`, `lg`, `appletv`, and `sonos` are uniform sources ([source adapters](../src/sources/adapters.mjs)). Each publishes a normalized observation. An Apple Health–style resolver dedupes those observations and picks one value per field (now playing, input label, video badge, codec, sample rate, bit depth, bitrate) using a fixed priority, then [frame.mjs](../src/display/frame.mjs) renders that single state. Yamaha wins codec and rate when it has them, and Sonos can still fill in a missing bit depth. Apple TV wins the label and title on a shared input. LG supplies `DV` / `HDR` / `SDR`.
 
-One `avr-tidbyt.service` can drive several Tidbyts. Copy [displays.json.example](displays.json.example) to `displays.json` (gitignored). Each display requires `deviceId` or `deviceIdEnv`. Point `deviceIdEnv` at `TIDBYT_DEVICE_ID` or `TIDBYT_DEVICE_ID_SUFFIX`, and `tokenEnv` at `TIDBYT_API_TOKEN` or `TIDBYT_API_TOKEN_SUFFIX`. A single-display setup with no `displays.json` still uses `TIDBYT_DEVICE_ID` from `.env`. `TIDBYT_API_BASE` is the only API base (default `https://api.tidbyt.com/v0/devices`). HTTPS is allowed for Tidbyt Cloud or an HTTPS Tronbyt. Plain HTTP is allowed only for loopback, private, link-local, Tailscale, or `.local` hosts. Raw tokens, client keys, credentials, and unknown keys are rejected in `displays.json`. `npm run probe`, `preview`, `push`, `watch`, and `start` accept `--display <id>` and reject unknown flags. Preview with more than one display requires that flag. With no `displays.json`, the service keeps using `.env`: `AVR_IP` (default `yamaha.local`) plus optional LG, Apple TV, and `SONOS_PORT_*`. Set `SONOS_IP` and leave `AVR_IP` empty for a standalone Sonos room with no receiver.
+One `avr-tidbyt.service` can drive several Tidbyts. Copy [displays.json.example](../examples/displays.json.example) to `displays.json` (gitignored). Each display requires `deviceId` or `deviceIdEnv`. Point `deviceIdEnv` at `TIDBYT_DEVICE_ID` or `TIDBYT_DEVICE_ID_SUFFIX`, and `tokenEnv` at `TIDBYT_API_TOKEN` or `TIDBYT_API_TOKEN_SUFFIX`. A single-display setup with no `displays.json` still uses `TIDBYT_DEVICE_ID` from `.env`. `TIDBYT_API_BASE` is the only API base (default `https://api.tidbyt.com/v0/devices`). HTTPS is allowed for Tidbyt Cloud or an HTTPS Tronbyt. Plain HTTP is allowed only for loopback, private, link-local, Tailscale, or `.local` hosts. Raw tokens, client keys, credentials, and unknown keys are rejected in `displays.json`. `npm run probe`, `preview`, `push`, `watch`, and `start` accept `--display <id>` and reject unknown flags. Preview with more than one display requires that flag. With no `displays.json`, the service keeps using `.env`: `AVR_IP` (default `yamaha.local`) plus optional LG, Apple TV, and `SONOS_PORT_*`. Set `SONOS_IP` and leave `AVR_IP` empty for a standalone Sonos room with no receiver.
 
 ## Apple Music lookup and bit depth
 
@@ -88,7 +88,7 @@ When playback metadata is incomplete, the service can query Apple’s US music c
 
 ## LG pairing permissions
 
-Before accepting the webOS prompt, be aware that the pairing manifest requests TV power and input control, keyboard and mouse access, app launch, and settings writes, among other permissions. The full list is in `PAIRING_MANIFEST`. [LG integration](lg.mjs)
+Before accepting the webOS prompt, be aware that the pairing manifest requests TV power and input control, keyboard and mouse access, app launch, and settings writes, among other permissions. The full list is in `PAIRING_MANIFEST`. [LG integration](../src/sources/lg.mjs)
 
 During polling the service reads power state and picture mode. A diagnostic probe also reads the foreground app on an active TV. The minimum permission set for these reads across supported firmware is unverified. Pairing saves the client key in `.env`. Later connections verify the stored certificate pin before sending the key.
 
@@ -103,7 +103,7 @@ During polling the service reads power state and picture mode. A diagnostic prob
 - `npm run start` — poll continuously and push changes to Tidbyt
 
 ## 24/7 systemd Deployment
-Set `User=` to an existing account that can read `.env` and `WorkingDirectory=` to the checkout containing it. The template uses `avr-tidbyt` and `/opt/avr-tidbyt`. Confirm that Node.js 22.9 or newer is on the service’s PATH, then install the unit. [Service template](avr-tidbyt.service)
+Set `User=` to an existing account that can read `.env` and `WorkingDirectory=` to the checkout containing it. The template uses `avr-tidbyt` and `/opt/avr-tidbyt`. Confirm that Node.js 22.9 or newer is on the service’s PATH, then install the unit. [Service template](../avr-tidbyt.service)
 
 ```bash
 sudo cp avr-tidbyt.service /etc/systemd/system/avr-tidbyt.service

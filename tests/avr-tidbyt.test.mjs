@@ -21,7 +21,7 @@ import {
   normalizeAppleMusicKey,
   parseAppleMusicBadges,
   pickBestItunesMatch,
-} from './apple-music.mjs';
+} from '../src/services/apple-music.mjs';
 import {
   AppleTvClient,
   appleMusicNowPlaying,
@@ -31,7 +31,7 @@ import {
   pairAppleTv,
   readAppleTvOnce,
   shouldPollAppleTv,
-} from './appletv.mjs';
+} from '../src/sources/appletv.mjs';
 import {
   annotateNetError,
   buildRemoteEnvScript,
@@ -57,17 +57,18 @@ import {
   upsertRemoteEnv,
   normalizeDeviceHost,
   tidbytClient,
-} from './avr-tidbyt.mjs';
-import { assertTidbytApiBase, loadDisplayConfigs } from './config.mjs';
+} from '../avr-tidbyt.mjs';
+import { assertTidbytApiBase, loadDisplayConfigs } from '../src/config.mjs';
 import {
   DEFAULT_PRIORITIES,
   matchesInput,
   resolveDisplayState,
   SOURCE_TYPES,
-} from './resolver.mjs';
-import { createDisplayController, createLgSource } from './sources.mjs';
-import { readBoundedBody, readBoundedJson } from './bounded-body.mjs';
-import { buildMarqueePlan, formatMusicFooter, formatRateLine, renderFrame } from './frame.mjs';
+} from '../src/display/resolver.mjs';
+import { createDisplayController } from '../src/services/display-controller.mjs';
+import { createLgSource } from '../src/sources/adapters.mjs';
+import { readBoundedBody, readBoundedJson } from '../src/http.mjs';
+import { buildMarqueePlan, formatMusicFooter, formatRateLine, renderFrame } from '../src/display/frame.mjs';
 import {
   LgClient,
   LG_PIN_REQUIRED,
@@ -82,7 +83,7 @@ import {
   readLgOnce,
   upsertEnvFile,
   validateClientKey,
-} from './lg.mjs';
+} from '../src/sources/lg.mjs';
 import {
   decodeXml,
   detectSonosService,
@@ -95,10 +96,10 @@ import {
   resolveSonosCoordinator,
   trackFromPositionXml,
   xmlTag,
-} from './sonos.mjs';
+} from '../src/sources/sonos.mjs';
 
 const fingerprint = 'AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89';
-const atvBridgePath = fileURLToPath(new URL('./atv-bridge.py', import.meta.url));
+const atvBridgePath = fileURLToPath(new URL('../src/sources/atv-bridge.py', import.meta.url));
 
 function fakeWs(seen) {
   const ws = new EventEmitter();
@@ -1918,7 +1919,7 @@ test('Tidbyt releases ignored bodies and bounds and redacts error details', asyn
 });
 
 test('systemd uses the CLI dotenv syntax for an existing installation', async (t) => {
-  const unit = await readFile(new URL('./avr-tidbyt.service', import.meta.url), 'utf8');
+  const unit = await readFile(new URL('../avr-tidbyt.service', import.meta.url), 'utf8');
   const exec = unit.match(/^ExecStart=(.*)$/m)[1].split(' ');
   const flag = exec.find(arg => arg.startsWith('--env-file='));
   assert.equal(flag, '--env-file=.env');
@@ -6266,8 +6267,8 @@ test('readLgOnce reports abort instead of a partial foreground snapshot', async 
 });
 
 test('the docs do not advertise Yamaha mute state', () => {
-  const readme = readFileSync(new URL('./README.md', import.meta.url), 'utf8');
-  const setup = readFileSync(new URL('./SETUP.md', import.meta.url), 'utf8');
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const setup = readFileSync(new URL('../docs/SETUP.md', import.meta.url), 'utf8');
   assert.doesNotMatch(readme, /mute state/i);
   assert.doesNotMatch(setup, /mute state/i);
   assert.match(setup, /NetUSB\/Spotify Connect\/AirPlay Now Playing metadata/);

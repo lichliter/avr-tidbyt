@@ -2,18 +2,17 @@ import { spawn } from 'node:child_process';
 import { isIPv6 } from 'node:net';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { cancelBody, readBoundedJson } from './bounded-body.mjs';
-import { assertTidbytApiBase, assertTidbytId, loadDisplayConfigs } from './config.mjs';
+import { applyTiming, loadDisplayConfigs, pollMs, timeoutMs } from './src/config.mjs';
+import { redact } from './src/http.mjs';
 import {
   appleMusicNowPlaying,
   appleTvNowPlaying,
   pairAppleTv,
   readAppleTvOnce,
   shouldPollAppleTv,
-} from './appletv.mjs';
-import { renderFrame } from './frame.mjs';
+} from './src/sources/appletv.mjs';
+import { renderFrame } from './src/display/frame.mjs';
 import {
   assertClientKeyPinned,
   matchEnvAssignment,
@@ -25,10 +24,18 @@ import {
   unquoteEnvValue,
   validateCertFingerprint,
   upsertEnvFile,
-} from './lg.mjs';
-import { resolveDisplayState } from './resolver.mjs';
-import { readSonosNowPlaying } from './sonos.mjs';
-import { createDisplayController } from './sources.mjs';
+} from './src/sources/lg.mjs';
+import { resolveDisplayState } from './src/display/resolver.mjs';
+import { readSonosNowPlaying } from './src/sources/sonos.mjs';
+import { cleanBitDepth, cleanBitrate, cleanSampleRate, codecBadge, fetchYamaha, readYamahaPlaying } from './src/sources/yamaha.mjs';
+import { createDisplayController } from './src/services/display-controller.mjs';
+import { noteDeviceTransition } from './src/services/polling.mjs';
+import { tidbytClient } from './src/services/tidbyt.mjs';
+
+export { parseMillisEnv } from './src/config.mjs';
+export { annotateNetError } from './src/http.mjs';
+export { createStateStabilizer, createWakeableSleep, noteDeviceTransition, publishChanged, runWatch } from './src/services/polling.mjs';
+export { cleanBitDepth, cleanBitrate, cleanSampleRate, codecBadge, fetchYamaha, tidbytClient };
 
 const avrHost = process.env.AVR_IP || 'yamaha.local';
 const lgHost = process.env.LG_TV_IP || '';
@@ -40,54 +47,6 @@ const appleTvInput = process.env.APPLE_TV_INPUT || '';
 const appleTvAirplayCredentials = process.env.APPLE_TV_AIRPLAY_CREDENTIALS || '';
 const appleTvCompanionCredentials = process.env.APPLE_TV_COMPANION_CREDENTIALS || '';
 
-let pollMs = 4000;
-let timeoutMs = 5000;
-
-const NETUSB_INPUTS = new Set([
-  'airplay', 'spotify', 'tidal', 'qobuz', 'deezer', 'amazon_music',
-  'pandora', 'napster', 'siriusxm', 'net_radio', 'server', 'usb', 'mc_link',
-]);
-const ANALOG_INPUTS = new Set(['phono', 'audio1', 'audio2', 'audio3', 'audio4']);
-const deviceDown = new Set();
-
-const MAX_TIMER_MS = 2147483647;
-
-export function parseMillisEnv(name, raw, fallback) {
-  if (raw == null || String(raw).trim() === '') return fallback;
-  const text = String(raw).trim();
-  const value = /^\d+$/.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isInteger(value) || value < 1000 || value > MAX_TIMER_MS) {
-    throw new Error(`${name} must be an integer from 1000 to ${MAX_TIMER_MS}`);
-  }
-  return value;
-}
-
-function applyTiming() {
-  pollMs = parseMillisEnv('POLL_MS', process.env.POLL_MS, 4000);
-  timeoutMs = parseMillisEnv('TIMEOUT_MS', process.env.TIMEOUT_MS, 5000);
-}
-
-export function annotateNetError(error, label) {
-  const message = error?.message || '';
-  const timedOut = error?.name === 'TimeoutError'
-    || error?.name === 'AbortError'
-    || /aborted due to timeout/i.test(message);
-  if (timedOut) return new Error(`${label} timed out`);
-  return new Error(`${label} failed: ${message || 'request failed'}`);
-}
-
-export function noteDeviceTransition(name, ok, error, state = deviceDown) {
-  if (!ok) {
-    if (state.has(name)) return;
-    state.add(name);
-    console.error(`${new Date().toISOString()} ${name} unavailable: ${error?.message || 'request failed'}`);
-    return;
-  }
-  if (!state.has(name)) return;
-  state.delete(name);
-  console.log(`${new Date().toISOString()} ${name} recovered`);
-}
-
 export function shouldPollSonos(inputId, host = sonosHost, inputs = sonosInput) {
   if (!host) return false;
   const allowed = String(inputs || '')
@@ -98,135 +57,12 @@ export function shouldPollSonos(inputId, host = sonosHost, inputs = sonosInput) 
   return allowed.includes(String(inputId || '').trim().toLowerCase());
 }
 
-function requestSignal(timeout, signal) {
-  const timeoutSignal = AbortSignal.timeout(timeout);
-  return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
-}
-
-function formatHttpHost(host) {
-  const value = String(host || '').trim();
-  const bare = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
-  return bare.includes(':') ? `[${bare}]` : bare;
-}
-
-export async function fetchYamaha(host, pathname, version = 'v1', {
-  signal,
-  fetchImpl = fetch,
-  maxBytes = 262144,
-  timeoutMs: requestTimeout,
-} = {}) {
-  const timeout = requestTimeout ?? timeoutMs;
-  const label = `Yamaha ${pathname}`;
-  let response;
-  try {
-    response = await fetchImpl(
-      `http://${formatHttpHost(host)}/YamahaExtendedControl/${version}/${pathname}`,
-      { redirect: 'error', signal: requestSignal(timeout, signal) },
-    );
-  } catch (error) {
-    throw annotateNetError(error, label);
-  }
-  if (!response.ok) {
-    await cancelBody(response);
-    throw new Error(`${label}: HTTP ${response.status}`);
-  }
-  let data;
-  try {
-    data = await readBoundedJson(response, maxBytes);
-  } catch (error) {
-    throw annotateNetError(error, label);
-  }
-  if (data.response_code !== 0) {
-    throw new Error(`${label}: response_code ${data.response_code}`);
-  }
-  return data;
-}
-
 function yamaha(pathname, version = 'v1', options = {}) {
   return fetchYamaha(avrHost, pathname, version, options);
 }
 
-export function cleanSampleRate(fs) {
-  const value = typeof fs === 'string' ? fs.trim().toUpperCase() : '';
-  if (!value || /^-+$/.test(value)) return null;
-  return value;
-}
-
-export function cleanBitDepth(bit) {
-  if (typeof bit === 'number') {
-    if (!Number.isFinite(bit) || bit <= 0) return null;
-    return `${Math.round(bit)} BIT`;
-  }
-  const value = typeof bit === 'string' ? bit.trim().toUpperCase() : '';
-  if (!value || /^-+$/.test(value)) return null;
-  const match = value.match(/^(\d+)\s*(?:-?\s*BIT)?$/);
-  if (match) {
-    const bits = Number(match[1]);
-    return bits > 0 ? `${bits} BIT` : null;
-  }
-  return value;
-}
-
-export function cleanBitrate(bitrate) {
-  if (typeof bitrate === 'number') {
-    if (!Number.isFinite(bitrate) || bitrate <= 0) return null;
-    return `${Math.round(bitrate)} KBPS`;
-  }
-  const value = typeof bitrate === 'string' ? bitrate.trim().toUpperCase() : '';
-  if (!value || /^-+$/.test(value)) return null;
-  const match = value.match(/^(\d+(?:\.\d+)?)\s*(?:KBPS|K)?$/);
-  if (match) {
-    const rate = Math.round(Number(match[1]));
-    return rate > 0 ? `${rate} KBPS` : null;
-  }
-  return value;
-}
-
-export function codecBadge(audio, inputId) {
-  const input = String(inputId || '').trim().toLowerCase();
-  const format = typeof audio?.format === 'string' ? audio.format.trim().toUpperCase() : '';
-  if (format === 'ANALOG' || (ANALOG_INPUTS.has(input) && (!format || /^-+$/.test(format)))) {
-    return { codec: 'ANALOG', family: 'orange' };
-  }
-  if (audio?.error || !format || /^-+$/.test(format)) {
-    return { codec: 'NO SIGNAL', family: 'other' };
-  }
-  if (input === 'airplay' && format === 'DIGITAL') {
-    return { codec: null, family: 'other' };
-  }
-  if (format.includes('ATMOS')) return { codec: 'DOLBY ATMOS', family: 'atmos' };
-  if (/DTS[- :]*X\b/.test(format)) return { codec: 'DTS:X', family: 'orange' };
-  if (/DTS[- ]*HD\s*(MSTR|MA)/.test(format)) return { codec: 'DTS-HD MA', family: 'orange' };
-  if (/DTS[- ]*HD/.test(format)) return { codec: 'DTS-HD', family: 'orange' };
-  if (format.includes('TRUEHD')) return { codec: 'DOLBY TRUEHD', family: 'orange' };
-  if (/DOLBY DIGITAL\+|DOLBY DIGITAL PLUS|DD\+|E-?AC-?3/.test(format)) {
-    return { codec: 'DOLBY DD+', family: 'orange' };
-  }
-  if (/DOLBY DIGITAL|AC-?3/.test(format)) return { codec: 'DOLBY DD', family: 'orange' };
-  if (format.includes('PCM')) return { codec: 'PCM', family: 'pcm' };
-  if (format.includes('DSD')) return { codec: 'DSD', family: 'orange' };
-  return { codec: format, family: 'orange' };
-}
-
 function isVideoInput(inputId) {
   return inputId.startsWith('hdmi') || inputId === 'tv';
-}
-
-async function readYamahaNowPlaying(inputId, { signal, fetchImpl } = {}) {
-  if (!NETUSB_INPUTS.has(inputId)) return null;
-  try {
-    const info = await yamaha('netusb/getPlayInfo', 'v1', { signal, fetchImpl });
-    if (info.playback !== 'play') return null;
-    const track = info.track?.trim() || '';
-    if (!track) return null;
-    return {
-      track,
-      artist: info.artist?.trim() || '',
-      album: info.album?.trim() || '',
-    };
-  } catch {
-    return null;
-  }
 }
 
 async function readSonos(inputId, { signal } = {}) {
@@ -283,58 +119,6 @@ async function readAppleTv(inputId, { appleTvClient, oneShot = false, signal } =
   return (await appleTvClient?.readState({ waitMs: 2500, signal })) || null;
 }
 
-const AUDIO_FIELDS = ['codec', 'family', 'sampleRate', 'bitDepth', 'bitrate'];
-
-function holdAudioFields(next, committed) {
-  const held = { ...next };
-  for (const key of AUDIO_FIELDS) {
-    if (Object.hasOwn(committed, key)) held[key] = committed[key];
-    else delete held[key];
-  }
-  return held;
-}
-
-export function createStateStabilizer({ noSignalGraceMs = 4500, rateSkewGraceMs = 2500, now = Date.now } = {}) {
-  let committed = null;
-  let pendingNoSignalSince = null;
-  let pendingRateSkewSince = null;
-
-  return function stabilize(next) {
-    if (!next || next.power !== 'on') {
-      committed = next;
-      pendingNoSignalSince = null;
-      pendingRateSkewSince = null;
-      return next;
-    }
-
-    const t = now();
-    const sameInput = committed?.power === 'on' && committed.input === next.input;
-
-    // Hold through brief HDMI clock re-locks (NO SIGNAL for 1-2s on sample rate change).
-    if (sameInput && committed.codec && committed.codec !== 'NO SIGNAL' && next.codec === 'NO SIGNAL') {
-      pendingRateSkewSince = null;
-      pendingNoSignalSince ??= t;
-      if (t - pendingNoSignalSince < noSignalGraceMs) return holdAudioFields(next, committed);
-    }
-    pendingNoSignalSince = null;
-
-    // On Apple Music, HDMI sample rate often switches 1-2s before MRP pushes the new track title.
-    // Wait briefly so the new rate and new track publish together in a single clean frame.
-    const sameTrack = sameInput
-      && committed.appleMusicPlaying && next.appleMusicPlaying
-      && committed.nowPlaying?.track
-      && committed.nowPlaying.track === next.nowPlaying?.track;
-    if (sameTrack && committed.sampleRate && next.sampleRate && committed.sampleRate !== next.sampleRate) {
-      pendingRateSkewSince ??= t;
-      if (t - pendingRateSkewSince < rateSkewGraceMs) return holdAudioFields(next, committed);
-    }
-    pendingRateSkewSince = null;
-
-    committed = next;
-    return next;
-  };
-}
-
 export async function readState(lgClient, {
   appleTvClient,
   appleMusicLookup,
@@ -372,7 +156,7 @@ export async function readState(lgClient, {
       : (isVideoInput(inputId) && lgClient?.enabled ? lgClient.readVideoState({ signal: abortSignal }) : null),
     readNowPlayingOverride
       ? readNowPlayingOverride(inputId, ctx)
-      : readYamahaNowPlaying(inputId, ctx),
+      : readYamahaPlaying(avrHost, inputId, ctx),
     readSonosOverride
       ? readSonosOverride(inputId, ctx)
       : readSonos(inputId, ctx),
@@ -444,25 +228,6 @@ export async function readState(lgClient, {
   return resolveDisplayState(observations, { appleMusicLookup });
 }
 
-export async function publishChanged(previous, state, publish, options) {
-  const key = JSON.stringify(state);
-  if (key === previous) return previous;
-  await publish?.(state, options);
-  return key;
-}
-
-async function tidbytErrorDetail(body, token) {
-  if (!body) return '';
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of body) {
-    size += chunk.length;
-    if (size > 1024) return '';
-    chunks.push(chunk);
-  }
-  return redact(Buffer.concat(chunks).toString('utf8'), [token]).slice(0, 120);
-}
-
 export function normalizeDeviceHost(host) {
   if (typeof host !== 'string') throw new Error('Invalid host');
   const value = host.trim();
@@ -472,133 +237,6 @@ export function normalizeDeviceHost(host) {
     return inner;
   }
   return value;
-}
-
-export function tidbytClient(config) {
-  const explicit = Boolean(config && typeof config === 'object');
-  let deviceId = explicit ? undefined : process.env.TIDBYT_DEVICE_ID;
-  if (explicit && config.deviceId !== undefined) {
-    deviceId = assertTidbytId(config.deviceId, 'TIDBYT_DEVICE_ID');
-  }
-  const token = explicit ? config.apiToken : process.env.TIDBYT_API_TOKEN;
-  if (!deviceId || !token) throw new Error('Set TIDBYT_DEVICE_ID and TIDBYT_API_TOKEN in .env');
-  if (!explicit) assertTidbytId(deviceId, 'TIDBYT_DEVICE_ID');
-  let installation;
-  if (!explicit) {
-    installation = process.env.TIDBYT_INSTALLATION_ID || 'yamahaavr';
-  } else if (config.installationId !== undefined) {
-    installation = assertTidbytId(config.installationId, 'installationId');
-  } else {
-    installation = 'yamahaavr';
-  }
-  assertTidbytId(installation, 'installationId');
-  const background = explicit
-    ? String(config.background ?? 'true')
-    : (process.env.TIDBYT_BACKGROUND ?? 'true');
-  if (background !== 'true' && background !== 'false') {
-    throw new Error('TIDBYT_BACKGROUND must be true or false');
-  }
-  const base = assertTidbytApiBase(explicit
-    ? (config.apiBase || process.env.TIDBYT_API_BASE || 'https://api.tidbyt.com/v0/devices')
-    : (process.env.TIDBYT_API_BASE || 'https://api.tidbyt.com/v0/devices'));
-  const requestTimeout = explicit && config.timeoutMs ? config.timeoutMs : timeoutMs;
-  const fetchImpl = explicit && config.fetchImpl ? config.fetchImpl : fetch;
-  const device = `${base}/${encodeURIComponent(deviceId)}`;
-
-  return async (state, { signal } = {}) => {
-    const standby = state.power === 'standby';
-    const operation = standby ? 'delete' : 'push';
-    const url = standby
-      ? `${device}/installations/${encodeURIComponent(installation)}`
-      : `${device}/push`;
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: standby ? 'DELETE' : 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: standby ? undefined : JSON.stringify({
-          deviceID: deviceId,
-          installationID: installation,
-          background: background === 'true',
-          image: (await renderFrame(state)).toString('base64'),
-        }),
-        redirect: 'error',
-        signal: requestSignal(requestTimeout, signal),
-      });
-    } catch (error) {
-      if (signal?.aborted) throw new Error(`Tidbyt ${operation} aborted`);
-      throw annotateNetError(error, `Tidbyt ${operation}`);
-    }
-    if (!response.ok && !(standby && response.status === 404)) {
-      const detail = await tidbytErrorDetail(response.body, token).catch(() => '');
-      throw new Error(`Tidbyt ${operation}: HTTP ${response.status}${detail ? ` (${detail})` : ''}`);
-    }
-    await response.body?.cancel().catch(() => {});
-  };
-}
-
-export async function runWatch({
-  readState: read,
-  publish,
-  sleep = delay,
-  signal = new AbortController().signal,
-  logger = console,
-  pollMs: interval = pollMs,
-  now = () => performance.now(),
-} = {}) {
-  let previous;
-  let lastError;
-  while (!signal.aborted) {
-    const started = now();
-    let publishing = false;
-    try {
-      const state = await read();
-      if (signal.aborted) break;
-      const before = previous;
-      publishing = true;
-      previous = await publishChanged(previous, state, publish, { signal });
-      publishing = false;
-      if (previous !== before) logger.log(new Date().toISOString(), previous);
-      lastError = undefined;
-    } catch (error) {
-      if (publishing) previous = undefined;
-      const message = error?.message || String(error);
-      if (lastError !== message) {
-        logger.error(new Date().toISOString(), message);
-        lastError = message;
-      }
-    }
-    if (signal.aborted) break;
-    await sleep(Math.max(0, interval - (now() - started)));
-  }
-}
-
-export function createWakeableSleep() {
-  let pending = false;
-  let wakeSleep;
-  return {
-    wake() {
-      if (wakeSleep) wakeSleep();
-      else pending = true;
-    },
-    sleep(ms) {
-      if (pending || ms <= 0) {
-        pending = false;
-        return Promise.resolve();
-      }
-      return new Promise(resolve => {
-        const timer = setTimeout(() => wakeSleep(), ms);
-        wakeSleep = () => {
-          clearTimeout(timer);
-          wakeSleep = null;
-          resolve();
-        };
-      });
-    },
-  };
 }
 
 export function parseDisplayArgs(argv, { maxPositionals } = {}) {
@@ -739,14 +377,6 @@ export async function pushDisplays(controllers, { log = (...args) => console.log
     ));
     throw new Error(`Push failed for ${ids.join(', ')} (${failed.join('; ')})`);
   }
-}
-
-function redact(text, secrets) {
-  let out = String(text || '');
-  for (const secret of secrets) {
-    if (secret) out = out.split(secret).join('[redacted]');
-  }
-  return out;
 }
 
 export function buildRemoteEnvScript({ remotePath, updates, rotate = false }) {

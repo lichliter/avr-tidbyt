@@ -46,6 +46,24 @@ const KNOWN_KEYS = new Set([
   ...PRIORITY_KEYS,
 ]);
 
+export let pollMs = 4000;
+export let timeoutMs = 5000;
+
+export function parseMillisEnv(name, raw, fallback) {
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const text = String(raw).trim();
+  const value = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isInteger(value) || value < 1000 || value > MAX_TIMER_MS) {
+    throw new Error(`${name} must be an integer from 1000 to ${MAX_TIMER_MS}`);
+  }
+  return value;
+}
+
+export function applyTiming() {
+  pollMs = parseMillisEnv('POLL_MS', process.env.POLL_MS, 4000);
+  timeoutMs = parseMillisEnv('TIMEOUT_MS', process.env.TIMEOUT_MS, 5000);
+}
+
 function assertKeys(object, allowed, where) {
   for (const key of Object.keys(object)) {
     if (allowed.has(key)) continue;

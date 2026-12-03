@@ -1,4 +1,4 @@
-import { appleMusicAudioOverride, parseSampleRateKhz } from './apple-music.mjs';
+import { appleMusicAudioOverride, parseSampleRateKhz } from '../services/apple-music.mjs';
 
 export const SOURCE_TYPES = ['yamaha', 'lg', 'appletv', 'sonos'];
 
