@@ -4338,6 +4338,226 @@ asyncio.run(check())
   });
 });
 
+test('atv-bridge refreshes MRP playback queue in watch mode to clear stale paused items', () => {
+  const fixture = `
+import asyncio, os, runpy, sys, types
+
+bridge_path = sys.argv[1]
+SET_STATE_MESSAGE = 4
+PLAYBACK_QUEUE_REQUEST_MESSAGE = 32
+
+class Proto:
+    def __init__(self, **fields):
+        self._fields = set()
+        for key, value in fields.items():
+            setattr(self, key, value)
+            if value is not None:
+                self._fields.add(key)
+
+    def HasField(self, name):
+        return name in self._fields
+
+class InvalidStateError(Exception):
+    pass
+
+def make_path(bundle, player_id):
+    return Proto(
+        client=Proto(bundleIdentifier=bundle) if bundle is not None else None,
+        player=Proto(identifier=player_id) if player_id is not None else None,
+    )
+
+def make_queue_resp(bundle, player_id, items, location=0, error_code=0, use_resolved=True):
+    path = make_path(bundle, player_id)
+    queue = Proto(
+        contentItems=list(items),
+        location=location,
+        resolvedPlayerPath=path if use_resolved else None,
+    )
+    inner = Proto(
+        playbackQueue=queue,
+        playerPath=path,
+    )
+    return Proto(type=SET_STATE_MESSAGE, errorCode=error_code, _inner=inner)
+
+def make_req_msg():
+    return Proto(type=PLAYBACK_QUEUE_REQUEST_MESSAGE, _inner=Proto())
+
+pyatv = types.ModuleType('pyatv')
+pyatv.const = types.ModuleType('pyatv.const')
+pyatv.const.Protocol = types.SimpleNamespace(MRP='mrp', AirPlay='airplay', Companion='companion')
+pyatv.protocols = types.ModuleType('pyatv.protocols')
+pyatv.protocols.mrp = types.ModuleType('pyatv.protocols.mrp')
+pyatv.protocols.mrp.messages = types.SimpleNamespace(create=lambda msg_type: make_req_msg())
+pyatv.protocols.mrp.protobuf = types.SimpleNamespace(
+    SET_STATE_MESSAGE=SET_STATE_MESSAGE,
+    PLAYBACK_QUEUE_REQUEST_MESSAGE=PLAYBACK_QUEUE_REQUEST_MESSAGE,
+    extract_inner=lambda msg: getattr(msg, '_inner', None),
+)
+pyatv.interface = types.SimpleNamespace(PushListener=object, DeviceListener=object)
+
+sys.modules['pyatv'] = pyatv
+sys.modules['pyatv.const'] = pyatv.const
+sys.modules['pyatv.protocols'] = pyatv.protocols
+sys.modules['pyatv.protocols.mrp'] = pyatv.protocols.mrp
+sys.modules['pyatv.protocols.mrp.messages'] = pyatv.protocols.mrp.messages
+sys.modules['pyatv.protocols.mrp.protobuf'] = pyatv.protocols.mrp.protobuf
+
+bridge = runpy.run_path(bridge_path)
+
+async def check():
+    sent = []
+    next_resp = {'value': None, 'error': None, 'on_send': None}
+
+    async def send_and_receive(msg, timeout=5.0):
+        sent.append((msg._inner, timeout))
+        if next_resp['on_send']:
+            fn = next_resp['on_send']
+            next_resp['on_send'] = None
+            fn()
+        if next_resp['error'] is not None:
+            err = next_resp['error']
+            next_resp['error'] = None
+            raise err
+        return next_resp['value']
+
+    yt_item = types.SimpleNamespace(metadata=types.SimpleNamespace(title='Old YouTube Vid', trackArtistName='Channel'))
+    player = types.SimpleNamespace(identifier='MediaRemote-DefaultPlayer', items=[yt_item], location=0)
+    client = types.SimpleNamespace(bundle_identifier='com.google.ios.youtube')
+    psm = types.SimpleNamespace(
+        protocol=types.SimpleNamespace(send_and_receive=send_and_receive),
+        client=client,
+        playing=player,
+    )
+    mrp = types.SimpleNamespace(psm=psm)
+    atv = types.SimpleNamespace(metadata=types.SimpleNamespace(get=lambda p: mrp))
+
+    # 1. Mismatched bundle (e.g. app switched mid-RPC) must not clobber the active player.
+    next_resp['value'] = make_queue_resp('com.google.ios.youtube', 'MediaRemote-DefaultPlayer', [])
+    def switch_to_music():
+        psm.client = types.SimpleNamespace(bundle_identifier='com.apple.TVMusic')
+    next_resp['on_send'] = switch_to_music
+    assert await bridge['refresh_mrp_queue'](atv, 5) is False
+    assert player.items == [yt_item]
+    assert sent[-1][0].location == 0 and sent[-1][0].length == 1 and sent[-1][0].includeMetadata is True
+
+    # 2. Error response or out-of-range location is ignored.
+    psm.client = client
+    next_resp['value'] = make_queue_resp('com.google.ios.youtube', 'MediaRemote-DefaultPlayer', [], error_code=1)
+    assert await bridge['refresh_mrp_queue'](atv, 5) is False
+    assert player.items == [yt_item]
+
+    next_resp['value'] = make_queue_resp('com.google.ios.youtube', 'MediaRemote-DefaultPlayer', [yt_item], location=3)
+    assert await bridge['refresh_mrp_queue'](atv, 5) is False
+    assert player.items == [yt_item]
+
+    # 3. Empty playbackQueue for the active player clears stale items.
+    next_resp['value'] = make_queue_resp('com.google.ios.youtube', 'MediaRemote-DefaultPlayer', [])
+    assert await bridge['refresh_mrp_queue'](atv, 5) is True
+    assert player.items == [] and player.location == 0
+
+    # 4. Once items are empty, refresh_mrp_queue is a no-op (no RPC sent).
+    count_before = len(sent)
+    assert await bridge['refresh_mrp_queue'](atv, 5) is False
+    assert len(sent) == count_before
+
+    # 5. Transport / InvalidStateError propagates so watch_device reconnects.
+    player.items = [yt_item]
+    next_resp['error'] = InvalidStateError('NOT_CONNECTED')
+    try:
+        await bridge['refresh_mrp_queue'](atv, 5)
+        raise AssertionError('expected InvalidStateError')
+    except InvalidStateError:
+        pass
+
+    next_resp['error'] = TimeoutError('timed out')
+    try:
+        await bridge['refresh_mrp_queue'](atv, 5)
+        raise AssertionError('expected TimeoutError')
+    except TimeoutError:
+        pass
+
+    # 6. End-to-end watch_device loop emits idle once the stale YouTube queue clears.
+    outputs = []
+    bridge['watch_device'].__globals__['emit'] = lambda payload: outputs.append(payload)
+
+    class FakePushUpdater:
+        listener = None
+        def start(self): pass
+        def stop(self): pass
+
+    class FakeMetadata:
+        app = types.SimpleNamespace(identifier='com.google.ios.youtube', name='YouTube')
+        def get(self, proto):
+            return mrp
+        async def playing(self):
+            if player.items:
+                meta = player.items[player.location].metadata
+                return types.SimpleNamespace(
+                    device_state=types.SimpleNamespace(name='Paused'),
+                    title=meta.title,
+                    artist=meta.trackArtistName,
+                    album='',
+                )
+            return types.SimpleNamespace(
+                device_state=types.SimpleNamespace(name='Idle'),
+                title='',
+                artist='',
+                album='',
+            )
+
+    fake_atv = types.SimpleNamespace(
+        metadata=FakeMetadata(),
+        push_updater=FakePushUpdater(),
+        listener=None,
+        close=lambda: [],
+    )
+    async def fake_scan(loop, hosts=None, timeout=5):
+        return [types.SimpleNamespace(set_credentials=lambda *a: None)]
+    async def fake_connect(cfg, loop):
+        return fake_atv
+    pyatv.scan = fake_scan
+    pyatv.connect = fake_connect
+
+    player.items = [yt_item]
+    next_resp['value'] = make_queue_resp('com.google.ios.youtube', 'MediaRemote-DefaultPlayer', [])
+    stop_event = asyncio.Event()
+    sleeps = {'n': 0}
+    orig_sleep = asyncio.sleep
+    async def fast_sleep(delay, *args, **kwargs):
+        sleeps['n'] += 1
+        if sleeps['n'] >= 2:
+            stop_event.set()
+            await orig_sleep(0)
+            return
+        await orig_sleep(0)
+    asyncio.sleep = fast_sleep
+    try:
+        task = asyncio.create_task(bridge['watch_device']('mock', 5, stop_event))
+        stopped = asyncio.create_task(stop_event.wait())
+        await asyncio.wait((task, stopped), return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            await task
+        stopped.cancel()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    finally:
+        asyncio.sleep = orig_sleep
+
+    assert len(outputs) == 2, outputs
+    assert outputs[0]['state'] == 'paused' and outputs[0]['track'] == 'Old YouTube Vid', outputs[0]
+    assert outputs[1]['state'] == 'idle' and outputs[1]['track'] == '', outputs[1]
+
+asyncio.run(check())
+`;
+  execFileSync('python3', ['-c', fixture, atvBridgePath], {
+    timeout: 8000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+});
+
 test('parseAppleTvLine keeps valid MRP audio and drops malformed codecs', () => {
   const base = {
     ok: true,

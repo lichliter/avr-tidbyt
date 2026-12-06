@@ -241,6 +241,97 @@ def read_audio_format(atv, playing=None):
     return read_audio_state(atv, playing)[0]
 
 
+def _player_path_ids(path):
+    if path is None:
+        return ("", "")
+    client = submessage(path, "client")
+    player = submessage(path, "player")
+    return (
+        clean_str(getattr(client, "bundleIdentifier", "")) if client is not None else "",
+        clean_str(getattr(player, "identifier", "")) if player is not None else "",
+    )
+
+
+async def refresh_mrp_queue(atv, timeout):
+    """Refresh the active MRP player's queue so cleared queues do not stay stale in pyatv."""
+    try:
+        from pyatv.const import Protocol
+        from pyatv.protocols.mrp import messages, protobuf as pb
+    except Exception:
+        return False
+    try:
+        mrp = atv.metadata.get(Protocol.MRP)
+    except Exception:
+        return False
+    psm = getattr(mrp, "psm", None)
+    protocol = getattr(psm, "protocol", None)
+    send_and_receive = getattr(protocol, "send_and_receive", None)
+    active_client = getattr(psm, "client", None)
+    active_player = getattr(psm, "playing", None)
+    if not callable(send_and_receive) or active_client is None or active_player is None:
+        return False
+    if not getattr(active_player, "items", None):
+        return False
+
+    msg = messages.create(pb.PLAYBACK_QUEUE_REQUEST_MESSAGE)
+    req = pb.extract_inner(msg)
+    req.location = 0
+    req.length = 1
+    req.includeMetadata = True
+
+    budget = float(timeout)
+    try:
+        resp = await asyncio.wait_for(send_and_receive(msg, timeout=budget), budget)
+    except asyncio.CancelledError:
+        raise
+    except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError):
+        raise
+    except Exception as exc:
+        if type(exc).__name__ == "InvalidStateError":
+            raise
+        return False
+
+    if resp is None or getattr(resp, "errorCode", 0):
+        return False
+    if not has_optional_field(resp, "type") or getattr(resp, "type", None) != pb.SET_STATE_MESSAGE:
+        return False
+    setstate = pb.extract_inner(resp)
+    if setstate is None or not has_optional_field(setstate, "playbackQueue"):
+        return False
+    queue = submessage(setstate, "playbackQueue")
+    if queue is None:
+        return False
+
+    # Re-read after awaiting so an app or player switch mid-RPC is never clobbered.
+    current_client = getattr(psm, "client", None)
+    current_player = getattr(psm, "playing", None)
+    if current_client is None or current_player is None:
+        return False
+
+    resp_bundle, resp_player_id = _player_path_ids(submessage(queue, "resolvedPlayerPath"))
+    state_bundle, state_player_id = _player_path_ids(submessage(setstate, "playerPath"))
+    if not resp_bundle:
+        resp_bundle, resp_player_id = state_bundle, state_player_id
+    elif not resp_player_id and (not state_bundle or state_bundle == resp_bundle):
+        resp_player_id = state_player_id
+    cur_bundle = clean_str(getattr(current_client, "bundle_identifier", ""))
+    cur_player_id = clean_str(getattr(current_player, "identifier", ""))
+    if not resp_bundle or resp_bundle != cur_bundle:
+        return False
+    if resp_player_id and cur_player_id and resp_player_id != cur_player_id:
+        return False
+
+    new_items = list(getattr(queue, "contentItems", ()) or ())
+    new_location = getattr(queue, "location", 0)
+    if not isinstance(new_location, int) or isinstance(new_location, bool) or new_location < 0:
+        new_location = 0
+    if new_items and new_location >= len(new_items):
+        return False
+    current_player.items = new_items
+    current_player.location = new_location if new_items else 0
+    return True
+
+
 def build_snapshot(app, playing, audio=None, audio_checked=False):
     app_id = clean_str(getattr(app, "identifier", "")) if app else ""
     app_name = clean_str(getattr(app, "name", "")) if app else ""
@@ -383,6 +474,7 @@ async def watch_device(host, timeout, stop_event, close_tasks=None):
         atv.push_updater.start()
         while True:
             await asyncio.sleep(4.0)
+            await refresh_mrp_queue(atv, timeout)
             playing = await asyncio.wait_for(atv.metadata.playing(), timeout)
             audio, audio_checked = read_audio_state(atv, playing)
             publish(read_app(atv), playing, audio, audio_checked)
