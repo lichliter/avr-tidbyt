@@ -6,8 +6,6 @@ import { pathToFileURL } from 'node:url';
 import { applyTiming, loadDisplayConfigs, pollMs, timeoutMs } from './src/config.mjs';
 import { redact } from './src/http.mjs';
 import {
-  appleMusicNowPlaying,
-  appleTvNowPlaying,
   pairAppleTv,
   readAppleTvOnce,
   shouldPollAppleTv,
@@ -25,9 +23,10 @@ import {
   validateCertFingerprint,
   upsertEnvFile,
 } from './src/sources/lg.mjs';
+import { appleTvObservation, sonosObservation } from './src/sources/adapters.mjs';
 import { resolveDisplayState } from './src/display/resolver.mjs';
 import { readSonosNowPlaying } from './src/sources/sonos.mjs';
-import { cleanBitDepth, cleanBitrate, cleanSampleRate, codecBadge, fetchYamaha, readYamahaPlaying } from './src/sources/yamaha.mjs';
+import { cleanBitDepth, cleanBitrate, cleanSampleRate, codecBadge, fetchYamaha, readYamahaPlaying, yamahaAudio } from './src/sources/yamaha.mjs';
 import { createDisplayController } from './src/services/display-controller.mjs';
 import { noteDeviceTransition } from './src/services/polling.mjs';
 import { tidbytClient } from './src/services/tidbyt.mjs';
@@ -177,13 +176,9 @@ export async function readState(lgClient, {
     powerAuthority: true,
     inputId,
     label: text || status.input || 'INPUT',
-    audio: {
-      ...codecBadge(signal.audio, inputId),
-      sampleRate: cleanSampleRate(signal.audio?.fs),
-      bitDepth: cleanBitDepth(signal.audio?.bit),
-      bitrate: cleanBitrate(signal.audio?.bitrate ?? signal.audio?.bit_rate),
-    },
-    nowPlaying: yamahaPlaying,
+    audio: yamahaAudio(signal, inputId),
+    playbackState: yamahaPlaying?.playbackState ?? null,
+    nowPlaying: yamahaPlaying?.nowPlaying ?? null,
   }];
   if (lgState) {
     observations.push({
@@ -192,40 +187,8 @@ export async function readState(lgClient, {
       video: lgState.dynamicRange || null,
     });
   }
-  if (sonosPlaying) {
-    const track = sonosPlaying.track?.trim?.() || sonosPlaying.track || '';
-    observations.push({
-      source: 'sonos',
-      active: true,
-      label: sonosPlaying.service || 'SONOS',
-      nowPlaying: track ? {
-        track,
-        artist: sonosPlaying.artist || '',
-        album: sonosPlaying.album || '',
-      } : null,
-      audio: {
-        codec: sonosPlaying.codec ?? null,
-        family: sonosPlaying.family || 'other',
-        sampleRate: sonosPlaying.sampleRate ?? null,
-        bitDepth: sonosPlaying.bitDepth ?? null,
-        bitrate: sonosPlaying.bitrate ?? null,
-      },
-    });
-  }
-  if (appleTvState || appleTvSelected) {
-    const nowPlaying = appleTvNowPlaying(appleTvState);
-    observations.push({
-      source: 'appletv',
-      active: true,
-      selected: appleTvSelected,
-      label: appleTvSelected ? 'APPLE TV' : '',
-      nowPlaying,
-      appleMusicPlaying: appleMusicNowPlaying(appleTvState),
-      mrpAudio: nowPlaying ? (appleTvState?.audio || null) : null,
-      mrpAudioChecked: Boolean(nowPlaying && appleTvState?.audioChecked),
-      mediaUnavailable: Boolean(appleTvSelected && !appleTvState?.ok),
-    });
-  }
+  if (sonosPlaying) observations.push(sonosObservation(sonosPlaying));
+  if (appleTvState || appleTvSelected) observations.push(appleTvObservation(appleTvState, appleTvSelected));
   return resolveDisplayState(observations, { appleMusicLookup });
 }
 

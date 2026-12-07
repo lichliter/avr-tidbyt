@@ -12,6 +12,7 @@ export const DEFAULT_PRIORITIES = {
   bitrate: ['yamaha', 'sonos', 'appletv'],
 };
 
+const ACTIVE_PLAYBACK_STATES = new Set(['playing', 'seeking', 'loading']);
 const VIDEO_VALUES = new Set(['DV', 'HDR', 'SDR']);
 
 export function matchesInput(inputId, patterns) {
@@ -109,7 +110,9 @@ export async function resolveDisplayState(observations, { priority, appleMusicLo
   if (list.some(obs => obs && obs.powerAuthority === true && !obs.active && obs.unavailable !== true)) {
     return { power: 'standby' };
   }
-  const known = list.filter(obs => obs && obs.unavailable !== true);
+  // A standalone Sonos room is on only while its transport is active.
+  const known = list.filter(obs => obs && obs.unavailable !== true
+    && (obs.source !== 'sonos' || ACTIVE_PLAYBACK_STATES.has(obs.playbackState)));
   const bySource = dedupeObservations(known);
   if (![...bySource.values()].some(obs => obs.active)) {
     if (list.some(obs => obs?.unavailable === true)) return null;
@@ -120,6 +123,7 @@ export async function resolveDisplayState(observations, { priority, appleMusicLo
   let nowPlaying = null;
   let nowPlayingSource = null;
   for (const obs of ordered(bySource, order.nowPlaying)) {
+    if (!ACTIVE_PLAYBACK_STATES.has(obs.playbackState)) continue;
     nowPlaying = copyNowPlaying(obs.nowPlaying);
     if (nowPlaying) {
       nowPlayingSource = obs.source;
@@ -145,13 +149,14 @@ export async function resolveDisplayState(observations, { priority, appleMusicLo
 
   const appleTv = bySource.get('appletv');
   const sonosObs = bySource.get('sonos');
-  const appleMusic = appleTv?.active && appleTv.appleMusicPlaying && typeof appleTv.appleMusicPlaying === 'object'
+  const appleMusic = appleTv?.active && appleTv.playbackState === 'playing'
+    && appleTv.appleMusicPlaying && typeof appleTv.appleMusicPlaying === 'object'
     ? appleTv.appleMusicPlaying
     : null;
   const appleMusicOwnsPlayback = nowPlayingSource === 'appletv' && Boolean(appleMusic);
-  const audioOrder = (names) => (
-    appleMusicOwnsPlayback ? (names || []).filter(name => attributableSource(name)) : names
-  );
+  const appleTvAudioActive = ACTIVE_PLAYBACK_STATES.has(appleTv?.playbackState);
+  const audioOrder = (names) => (names || []).filter(name =>
+    (name !== 'appletv' || appleTvAudioActive) && (!appleMusicOwnsPlayback || attributableSource(name)));
 
   const primaryPick = firstAudio(bySource, audioOrder(order.audioCodec));
   const primary = primaryPick?.audio ?? null;
@@ -204,7 +209,7 @@ export async function resolveDisplayState(observations, { priority, appleMusicLo
   }
 
   const sonosAppleMusic = nowPlayingSource === 'sonos'
-    && sonosObs?.active
+    && sonosObs?.playbackState === 'playing'
     && sonosObs.appleMusicPlaying
     && typeof sonosObs.appleMusicPlaying === 'object'
     ? sonosObs.appleMusicPlaying

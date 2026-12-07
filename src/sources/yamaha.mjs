@@ -5,6 +5,10 @@ const NETUSB_INPUTS = new Set([
   'airplay', 'spotify', 'tidal', 'qobuz', 'deezer', 'amazon_music',
   'pandora', 'napster', 'siriusxm', 'net_radio', 'server', 'usb', 'mc_link',
 ]);
+const NETUSB_PLAYBACK_STATES = new Map([
+  ['play', 'playing'], ['pause', 'paused'], ['stop', 'stopped'], ['idle', 'idle'],
+  ['fast_forward', 'seeking'], ['fast_reverse', 'seeking'], ['loading', 'loading'],
+]);
 const ANALOG_INPUTS = new Set(['phono', 'audio1', 'audio2', 'audio3', 'audio4']);
 
 function formatHttpHost(host) {
@@ -121,13 +125,10 @@ export async function readYamahaPlaying(host, inputId, options) {
   if (!NETUSB_INPUTS.has(inputId)) return null;
   try {
     const info = await fetchYamaha(host, 'netusb/getPlayInfo', 'v1', options);
-    if (info.playback !== 'play') return null;
     const track = info.track?.trim() || '';
-    if (!track) return null;
     return {
-      track,
-      artist: info.artist?.trim() || '',
-      album: info.album?.trim() || '',
+      playbackState: NETUSB_PLAYBACK_STATES.get(info.playback) ?? null,
+      nowPlaying: track ? { track, artist: info.artist?.trim() || '', album: info.album?.trim() || '' } : null,
     };
   } catch {
     return null;

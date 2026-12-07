@@ -66,7 +66,7 @@ import {
   SOURCE_TYPES,
 } from '../src/display/resolver.mjs';
 import { createDisplayController } from '../src/services/display-controller.mjs';
-import { createLgSource } from '../src/sources/adapters.mjs';
+import { appleTvObservation, createLgSource, createSonosSource, createYamahaSource } from '../src/sources/adapters.mjs';
 import { readBoundedBody, readBoundedJson } from '../src/http.mjs';
 import { buildMarqueePlan, formatMusicFooter, formatRateLine, renderFrame } from '../src/display/frame.mjs';
 import {
@@ -560,33 +560,27 @@ test('Apple Music catalog matching, audioBadges parsing, overrides, and caching 
 });
 
 test('Apple TV keeps the format row and source across playing, paused and idle frames', async () => {
+  const resolveTrack = async (metadata, state) => {
+    const observation = appleTvObservation({ ok: true, ...metadata, state });
+    return (await resolveDisplayState([observation])).nowPlaying;
+  };
   const show = { appId: 'com.amazon.aiv.AIVApp', track: 'The Expanse', artist: 'S4 E5 Oppressor' };
-  const playing = appleTvNowPlaying({ ...show, state: 'playing' });
-  const paused = appleTvNowPlaying({ ...show, state: 'paused' });
+  const playing = await resolveTrack(show, 'playing');
+  const paused = await resolveTrack(show, 'paused');
   assert.deepEqual(playing, { track: show.track, artist: show.artist, album: '' });
   assert.equal(paused, null);
-  assert.deepEqual(appleTvNowPlaying({ ...show, state: 'seeking' }), playing);
-  assert.deepEqual(appleTvNowPlaying({ ...show, state: 'loading' }), playing);
-  assert.equal(appleTvNowPlaying({ ...show, state: 'idle' }), null);
-  assert.equal(appleTvNowPlaying({ ...show, state: 'stopped' }), null);
-  assert.equal(appleTvNowPlaying({ ...show, state: 'paused', track: '' }), null);
+  assert.deepEqual(await resolveTrack(show, 'seeking'), playing);
+  assert.deepEqual(await resolveTrack(show, 'loading'), playing);
 
-  // Apps like Netflix omit title/artist metadata during playback; fall back to appName (or PLAYING)
-  const netflix = { ok: true, appId: 'com.netflix.Netflix', appName: 'Netflix', track: '', artist: '', album: '' };
-  const netflixPlaying = appleTvNowPlaying({ ...netflix, state: 'playing' });
+  const netflix = { appId: 'com.netflix.Netflix', appName: 'Netflix' };
+  const netflixPlaying = await resolveTrack(netflix, 'playing');
   assert.deepEqual(netflixPlaying, { track: 'Netflix', artist: '', album: '' });
-  assert.equal(appleTvNowPlaying({ ...netflix, state: 'paused' }), null);
-  assert.deepEqual(appleTvNowPlaying({ ...netflix, state: 'seeking' }), netflixPlaying);
-  assert.equal(appleTvNowPlaying({ ...netflix, state: 'idle' }), null);
-  assert.equal(appleTvNowPlaying({ ...netflix, state: 'stopped' }), null);
-  assert.deepEqual(
-    appleTvNowPlaying({ ok: true, appId: null, appName: null, state: 'playing', track: '', artist: '', album: '' }),
-    { track: 'PLAYING', artist: '', album: '' },
-  );
-  assert.equal(
-    appleTvNowPlaying({ ok: true, appId: null, appName: null, state: 'loading', track: '', artist: '', album: '' }),
-    null,
-  );
+  assert.equal(await resolveTrack(netflix, 'paused'), null);
+  assert.deepEqual(await resolveTrack(netflix, 'seeking'), netflixPlaying);
+  assert.equal(await resolveTrack(netflix, 'idle'), null);
+  assert.equal(await resolveTrack(netflix, 'stopped'), null);
+  assert.deepEqual(await resolveTrack({}, 'playing'), { track: 'PLAYING', artist: '', album: '' });
+  assert.equal(await resolveTrack({}, 'loading'), null);
   // Apple Music fallback app name must not trigger Apple Music track lookup
   assert.equal(
     appleMusicNowPlaying({ ok: true, appId: 'com.apple.TVMusic', appName: 'Music', state: 'playing', track: '', artist: '', album: '' }),
@@ -4978,25 +4972,128 @@ test('Sonos service detection, audio inference, radio titles, and transport gati
     },
   });
   assert.equal(playing.service, 'RADIO');
+  assert.equal(playing.playbackState, 'playing');
   assert.equal(playing.track, 'So What');
   assert.deepEqual(urls, [
     'http://[::1]:1400/MediaRenderer/AVTransport/Control',
     'http://[::1]:1400/MediaRenderer/AVTransport/Control',
   ]);
-  for (const state of ['PAUSED_PLAYBACK', 'STOPPED', 'NO_MEDIA_PRESENT']) {
-    assert.equal(await readSonosNowPlaying({
-      host: '10.0.0.1',
-      fetchImpl: async () => new Response(`<CurrentTransportState>${state}</CurrentTransportState>`),
-    }), null);
-  }
-  await assert.rejects(() => readSonosNowPlaying({
-    host: '10.0.0.1',
-    fetchImpl: async () => new Response('<CurrentTransportState>TRANSITIONING</CurrentTransportState>'),
-  }), /transient CurrentTransportState/);
   await assert.rejects(() => readSonosNowPlaying({
     host: '10.0.0.1',
     fetchImpl: async () => new Response('<CurrentTransportState></CurrentTransportState>'),
   }), /invalid or missing CurrentTransportState/);
+});
+
+test('resolver only accepts titles with an explicit active playback state', async () => {
+  const receiver = { source: 'yamaha', active: true, nowPlaying: { track: 'Receiver title' } };
+  const tv = { source: 'appletv', active: true, nowPlaying: { track: 'TV title' } };
+  for (const playbackState of [undefined, null, 'paused', 'stopped', 'idle', 'play', 'PLAYING']) {
+    const inactive = playbackState === undefined ? tv : { ...tv, playbackState };
+    assert.equal((await resolveDisplayState([inactive, receiver])).nowPlaying, null);
+    const fallback = await resolveDisplayState([inactive, { ...receiver, playbackState: 'playing' }]);
+    assert.equal(fallback.nowPlaying.track, 'Receiver title');
+  }
+  for (const playbackState of ['playing', 'seeking', 'loading']) {
+    const state = await resolveDisplayState([{ ...tv, playbackState }, { ...receiver, playbackState: 'playing' }]);
+    assert.equal(state.nowPlaying.track, 'TV title');
+  }
+});
+
+test('inactive Apple TV MRP data cannot replace live wire audio or LG video', async () => {
+  const appleTv = appleTvObservation({
+    ok: true, state: 'paused', appId: 'com.apple.TVMusic', track: 'Old title',
+    audio: { codec: 'ALAC', sampleRate: 96000, bitDepth: 24, bitrate: 768000 },
+  });
+  assert.equal(appleTv.playbackState, 'paused');
+  assert.equal(appleTv.nowPlaying.track, 'Old title');
+  assert.equal(appleTv.audio.codec, 'ALAC');
+  const yamaha = {
+    source: 'yamaha', active: true,
+    audio: { codec: 'PCM', family: 'pcm', sampleRate: '48 KHZ' },
+  };
+  const lg = { source: 'lg', active: true, video: 'DV' };
+  const appleMusicLookup = { lookup() { assert.fail('inactive Apple TV triggered a catalog lookup'); } };
+  const order = ['appletv', 'yamaha'];
+  for (const playbackState of ['paused', 'stopped', 'idle', null, 'invalid']) {
+    const stale = { ...appleTv, playbackState, appleMusicPlaying: appleTv.nowPlaying, mrpAudioChecked: true };
+    const state = await resolveDisplayState([yamaha, lg, stale], {
+      priority: { audioCodec: order, sampleRate: order, bitDepth: order, bitrate: order }, appleMusicLookup,
+    });
+    assert.deepEqual(state, {
+      power: 'on', input: 'APPLE TV', mute: false, codec: 'PCM', family: 'pcm',
+      sampleRate: '48 KHZ', bitDepth: null, bitrate: null, video: 'DV', nowPlaying: null,
+    });
+  }
+  for (const playbackState of ['seeking', 'loading']) {
+    const moving = { ...appleTv, playbackState, appleMusicPlaying: appleTv.nowPlaying };
+    const state = await resolveDisplayState([moving], { appleMusicLookup });
+    assert.equal(state.nowPlaying.track, 'Old title');
+    assert.equal(state.codec, 'ALAC');
+    assert.equal(state.appleMusicPlaying, undefined);
+    const withoutMrp = { ...moving, audio: null, mrpAudio: null, mrpAudioChecked: false };
+    assert.equal((await resolveDisplayState([yamaha, withoutMrp], { appleMusicLookup })).codec, 'PCM');
+  }
+});
+
+test('Yamaha reports NetUSB transport and preserves live signal audio across pauses', async () => {
+  let playback;
+  const requests = [];
+  const source = createYamahaSource({ host: 'receiver.local' }, {
+    fetchImpl: async url => {
+      const method = new URL(url).pathname.split('/').at(-1);
+      requests.push(method);
+      if (method === 'getPlayInfo') return Response.json({ response_code: 0, playback, track: 'NetUSB title' });
+      assert.equal(method, 'getSignalInfo');
+      return Response.json({ response_code: 0, audio: { format: 'PCM', fs: '48 kHz' } });
+    },
+  });
+  for (const [raw, normalized, hasTitle] of [
+    ['play', 'playing', true], ['pause', 'paused', false], ['stop', 'stopped', false],
+    ['fast_forward', 'seeking', true], ['unknown', null, false],
+  ]) {
+    playback = raw;
+    const obs = await source.readObservation({ status: { inputId: 'spotify', label: 'Spotify' } });
+    assert.equal(obs.playbackState, normalized);
+    assert.equal(obs.nowPlaying.track, 'NetUSB title');
+    const state = await resolveDisplayState([obs]);
+    assert.equal(state.nowPlaying?.track ?? null, hasTitle ? 'NetUSB title' : null);
+    assert.equal(state.codec, 'PCM');
+    assert.equal(state.sampleRate, '48 KHZ');
+  }
+  requests.length = 0;
+  const hdmi = await source.readObservation({ status: { inputId: 'hdmi1', label: 'HDMI 1' } });
+  assert.equal(hdmi.playbackState ?? null, null);
+  assert.deepEqual(requests, ['getSignalInfo']);
+});
+
+test('Sonos reports transport state and skips metadata requests for inactive rooms', async () => {
+  const host = '10.0.0.1';
+  const requests = [];
+  let transport;
+  const source = createSonosSource({ host }, {
+    fetchImpl: async (_url, init) => {
+      const action = init.headers.SOAPACTION.split('#').at(-1).replace('"', '');
+      requests.push(action);
+      if (action === 'GetZoneGroupState') return new Response(soloGroup(host));
+      if (action === 'GetTransportInfo') return new Response(`<CurrentTransportState>${transport}</CurrentTransportState>`);
+      assert.equal(action, 'GetPositionInfo');
+      return new Response('<TrackURI>x-rincon-stream:RINCON_A</TrackURI>');
+    },
+  });
+  for (const [raw, normalized] of [['PAUSED_PLAYBACK', 'paused'], ['STOPPED', 'stopped'], ['NO_MEDIA_PRESENT', 'idle']]) {
+    transport = raw;
+    requests.length = 0;
+    const obs = await source.read();
+    assert.equal(obs.playbackState, normalized);
+    assert.deepEqual(await resolveDisplayState([obs]), { power: 'standby' });
+    assert.deepEqual(requests, ['GetZoneGroupState', 'GetTransportInfo']);
+  }
+  for (const [raw, normalized] of [['TRANSITIONING', 'loading'], ['PLAYING', 'playing']]) {
+    transport = raw;
+    const obs = await source.read();
+    assert.equal(obs.playbackState, normalized);
+    assert.equal((await resolveDisplayState([obs])).power, 'on');
+  }
 });
 
 test('resolver dedupes sources and backfills audio without a mute badge', async () => {
@@ -5012,18 +5109,19 @@ test('resolver dedupes sources and backfills audio without a mute badge', async 
     {
       source: 'yamaha', active: true, powerAuthority: true, inputId: 'hdmi1', label: 'HDMI1',
       audio: { codec: 'PCM', family: 'pcm', sampleRate: '44.1 KHZ', bitDepth: null, bitrate: '1411 KBPS' },
+      playbackState: 'playing',
       nowPlaying: { track: 'Receiver Title', artist: 'AVR', album: '' },
     },
     { source: 'lg', active: true, video: 'DV' },
     { source: 'lg', active: true, video: 'HDR' },
     {
-      source: 'appletv', active: true, selected: true, label: 'APPLE TV',
+      source: 'appletv', active: true, playbackState: 'playing', selected: true, label: 'APPLE TV',
       nowPlaying: { track: 'So What', artist: 'Miles Davis', album: 'Kind of Blue' },
       appleMusicPlaying: { track: 'So What', artist: 'Miles Davis', album: 'Kind of Blue' },
       mrpAudio: null,
     },
     {
-      source: 'sonos', active: true, label: 'SPOTIFY',
+      source: 'sonos', active: true, playbackState: 'playing', label: 'SPOTIFY',
       nowPlaying: { track: 'Other', artist: 'Someone', album: '' },
       audio: { codec: 'FLAC', family: 'orange', sampleRate: '96 KHZ', bitDepth: '24 BIT', bitrate: null },
     },
@@ -5046,7 +5144,7 @@ test('resolver dedupes sources and backfills audio without a mute badge', async 
       audio: { codec: null, family: 'other', sampleRate: null, bitDepth: null, bitrate: null },
     },
     {
-      source: 'sonos', active: true, label: 'AIRPLAY',
+      source: 'sonos', active: true, playbackState: 'playing', label: 'AIRPLAY',
       audio: { codec: 'FLAC', family: 'orange', sampleRate: '44.1 KHZ', bitDepth: '16 BIT', bitrate: null },
     },
   ]);
@@ -5057,7 +5155,7 @@ test('resolver dedupes sources and backfills audio without a mute badge', async 
   assert.equal(airplay.input, 'AIRPLAY');
 
   const bedroom = await resolveDisplayState([{
-    source: 'sonos', active: true, label: 'APPLE MUSIC',
+    source: 'sonos', active: true, playbackState: 'playing', label: 'APPLE MUSIC',
     nowPlaying: { track: 'Blue', artist: 'Ada', album: 'Sky' },
     audio: { codec: 'ALAC', family: 'pcm', sampleRate: '48 KHZ', bitDepth: '24 BIT', bitrate: null },
   }]);
@@ -5067,13 +5165,13 @@ test('resolver dedupes sources and backfills audio without a mute badge', async 
   assert.deepEqual(await resolveDisplayState([{ source: 'sonos', active: false }]), { power: 'standby' });
   assert.deepEqual(await resolveDisplayState([
     { source: 'yamaha', active: false, powerAuthority: true },
-    { source: 'sonos', active: true, label: 'SPOTIFY', nowPlaying: { track: 'A', artist: 'B', album: '' } },
+    { source: 'sonos', active: true, playbackState: 'playing', label: 'SPOTIFY', nowPlaying: { track: 'A', artist: 'B', album: '' } },
     { source: 'appletv', active: true, selected: true, label: 'APPLE TV' },
   ]), { power: 'standby' });
 
   const custom = await resolveDisplayState([
-    { source: 'appletv', active: true, selected: true, label: 'APPLE TV', nowPlaying: { track: 'TV', artist: '', album: '' } },
-    { source: 'sonos', active: true, label: 'QOBUZ', nowPlaying: { track: 'Disc', artist: 'Q', album: '' } },
+    { source: 'appletv', active: true, playbackState: 'playing', selected: true, label: 'APPLE TV', nowPlaying: { track: 'TV', artist: '', album: '' } },
+    { source: 'sonos', active: true, playbackState: 'playing', label: 'QOBUZ', nowPlaying: { track: 'Disc', artist: 'Q', album: '' } },
   ], { priority: { label: ['sonos', 'appletv'], nowPlaying: ['sonos', 'appletv'] } });
   assert.equal(custom.input, 'QOBUZ');
   assert.equal(custom.nowPlaying.track, 'Disc');
@@ -5086,6 +5184,7 @@ test('readState keeps mute off and prefers the Sonos service label', async () =>
     readSignal: async () => ({ audio: { format: 'PCM', fs: '44.1 kHz' } }),
     readYamahaNowPlaying: async () => null,
     readSonos: async () => ({
+      playbackState: 'playing',
       track: 'Say It.',
       artist: 'FKJ',
       album: '',
@@ -5755,12 +5854,12 @@ test('Apple Music overrides stay on Apple TV media and probe fails closed withou
   const lookup = { async lookup() { return { lossless: true, hiResLossless: false }; } };
   const sonosWon = await resolveDisplayState([
     {
-      source: 'appletv', active: true, selected: true, label: 'APPLE TV',
+      source: 'appletv', active: true, playbackState: 'playing', selected: true, label: 'APPLE TV',
       nowPlaying: { track: 'So What', artist: 'Miles', album: '' },
       appleMusicPlaying: { track: 'So What', artist: 'Miles', album: '' },
     },
     {
-      source: 'sonos', active: true, label: 'APPLE MUSIC',
+      source: 'sonos', active: true, playbackState: 'playing', label: 'APPLE MUSIC',
       nowPlaying: { track: 'Other', artist: 'Ada', album: '' },
       audio: { codec: 'AAC', family: 'orange', sampleRate: '44.1 KHZ', bitDepth: null },
     },
@@ -5777,7 +5876,7 @@ test('Apple Music overrides stay on Apple TV media and probe fails closed withou
     { source: 'lg', active: true, video: 'DV' },
     { source: 'appletv', active: true, selected: false, label: 'OTHER' },
     {
-      source: 'appletv', active: true, selected: true, label: 'APPLE TV',
+      source: 'appletv', active: true, playbackState: 'playing', selected: true, label: 'APPLE TV',
       nowPlaying: { track: 'Title', artist: '', album: '' },
     },
   ]);
@@ -6160,7 +6259,7 @@ test('an aborted Apple Music lookup does not cache a miss', async () => {
       audio: { codec: 'PCM', family: 'pcm', sampleRate: '44.1 KHZ', bitDepth: null },
     },
     {
-      source: 'appletv', active: true, selected: true, label: 'APPLE TV',
+      source: 'appletv', active: true, playbackState: 'playing', selected: true, label: 'APPLE TV',
       nowPlaying: { track: 'So What', artist: 'Miles', album: '' },
       appleMusicPlaying: { track: 'So What', artist: 'Miles', album: '' },
     },
@@ -6303,13 +6402,13 @@ test('an unrelated Sonos track cannot badge Apple Music as hi-res ALAC', async (
       audio: { codec: 'PCM', family: 'pcm', sampleRate: null, bitDepth: null, bitrate: null },
     },
     {
-      source: 'appletv', active: true, selected: true, label: 'APPLE TV',
+      source: 'appletv', active: true, playbackState: 'playing', selected: true, label: 'APPLE TV',
       nowPlaying: { track: 'So What', artist: 'Miles', album: '' },
       appleMusicPlaying: { track: 'So What', artist: 'Miles', album: '' },
       mrpAudio: null,
     },
     {
-      source: 'sonos', active: true, label: 'APPLE MUSIC',
+      source: 'sonos', active: true, playbackState: 'playing', label: 'APPLE MUSIC',
       nowPlaying: { track: 'Other', artist: 'Ada', album: '' },
       audio: { codec: 'ALAC', family: 'pcm', sampleRate: '96 KHZ', bitDepth: '24 BIT', bitrate: null },
     },
@@ -6799,6 +6898,7 @@ test('Apple Music on Apple TV keeps its own ALAC rates when Sonos is also playin
     {
       source: 'appletv',
       active: true,
+      playbackState: 'playing',
       selected: true,
       label: 'APPLE TV',
       nowPlaying: { track: 'So What', artist: 'Miles', album: '' },
@@ -6810,6 +6910,7 @@ test('Apple Music on Apple TV keeps its own ALAC rates when Sonos is also playin
     {
       source: 'sonos',
       active: true,
+      playbackState: 'playing',
       label: 'SPOTIFY',
       nowPlaying: { track: 'Other', artist: 'Ada', album: '' },
       audio: { codec: 'FLAC', family: 'orange', sampleRate: '96 KHZ', bitDepth: '24 BIT', bitrate: '1411 KBPS' },
@@ -7089,6 +7190,7 @@ test('Apple TV MRP bitrate is kept and resolved', async () => {
   const resolved = await resolveDisplayState([{
     source: 'appletv',
     active: true,
+    playbackState: 'playing',
     selected: true,
     label: 'APPLE TV',
     audio: { codec: 'ALAC', family: 'pcm', sampleRate: '48 KHZ', bitDepth: '24 BIT', bitrate: '256 KBPS' },
@@ -7188,6 +7290,7 @@ test('Apple Music excludes incompatible Apple TV MRP bit depth when Yamaha sets 
     {
       source: 'appletv',
       active: true,
+      playbackState: 'playing',
       selected: true,
       label: 'APPLE TV',
       nowPlaying: { track: 'Nights', artist: 'Frank Ocean', album: 'Blonde', appName: 'Music' },
@@ -7213,6 +7316,7 @@ test('Apple Music excludes incompatible Apple TV MRP bit depth when Yamaha sets 
     {
       source: 'appletv',
       active: true,
+      playbackState: 'playing',
       selected: true,
       label: 'APPLE TV',
       nowPlaying: { track: 'Nights', artist: 'Frank Ocean', album: 'Blonde', appName: 'Music' },
@@ -7370,6 +7474,7 @@ test('Apple Music falls back to Yamaha bit depth when higher-priority Apple TV r
     {
       source: 'appletv',
       active: true,
+      playbackState: 'playing',
       selected: true,
       label: 'APPLE TV',
       nowPlaying: { track: 'Nights', artist: 'Frank Ocean', album: 'Blonde', appName: 'Music' },
@@ -7818,6 +7923,7 @@ test('explicitly lossy Sonos l:0 vetoes Apple Music catalog lookup on standalone
   const standalone = await resolveDisplayState([{
     source: 'sonos',
     active: true,
+    playbackState: 'playing',
     label: 'APPLE MUSIC',
     lossy: true,
     nowPlaying: { track: 'So What', artist: 'Miles Davis', album: 'Kind of Blue' },
@@ -7839,6 +7945,7 @@ test('explicitly lossy Sonos l:0 vetoes Apple Music catalog lookup on standalone
     {
       source: 'sonos',
       active: true,
+      playbackState: 'playing',
       label: 'APPLE MUSIC',
       lossy: true,
       nowPlaying: { track: 'So What', artist: 'Miles Davis', album: 'Kind of Blue' },

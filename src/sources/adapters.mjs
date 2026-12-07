@@ -2,6 +2,7 @@ import {
   AppleTvClient,
   appleMusicNowPlaying,
   appleTvNowPlaying,
+  appleTvPlaybackState,
   readAppleTvOnce,
 } from './appletv.mjs';
 import { LgClient, assertClientKeyPinned, lgPowerStatus, readLgOnce } from './lg.mjs';
@@ -60,7 +61,23 @@ function appleTvAudio(mrpAudio) {
   };
 }
 
-function sonosObservation(playing) {
+export function appleTvObservation(state, selected = true) {
+  return {
+    source: 'appletv',
+    active: true,
+    selected,
+    label: selected ? 'APPLE TV' : '',
+    playbackState: appleTvPlaybackState(state),
+    nowPlaying: appleTvNowPlaying(state),
+    appleMusicPlaying: appleMusicNowPlaying(state),
+    audio: appleTvAudio(state?.audio),
+    mrpAudio: state?.audio ?? null,
+    mrpAudioChecked: Boolean(state?.audioChecked),
+    mediaUnavailable: selected && !state?.ok,
+  };
+}
+
+export function sonosObservation(playing) {
   if (!playing) return { source: 'sonos', active: false };
   const track = playing.track?.trim() || '';
   const appleMusicPlaying = playing.service === 'APPLE MUSIC' && track
@@ -74,6 +91,7 @@ function sonosObservation(playing) {
   return {
     source: 'sonos',
     active: true,
+    playbackState: playing.playbackState,
     label: playing.service || 'SONOS',
     nowPlaying: track ? {
       track,
@@ -87,7 +105,7 @@ function sonosObservation(playing) {
       family: playing.family || 'other',
       sampleRate: playing.sampleRate ?? null,
       bitDepth: playing.bitDepth ?? null,
-      bitrate: null,
+      bitrate: playing.bitrate ?? null,
     },
   };
 }
@@ -126,12 +144,14 @@ export function createYamahaSource(config, runtime = {}) {
       };
     },
     async readObservation({ signal, status }) {
-      const playingPromise = readYamahaPlaying(config.host, status.inputId, {
-        signal,
-        fetchImpl: fetchOf(runtime),
-        timeoutMs: timeoutOf(config, runtime),
-      });
-      const signalInfo = await call('main/getSignalInfo', signal);
+      const [playing, signalInfo] = await Promise.all([
+        readYamahaPlaying(config.host, status.inputId, {
+          signal,
+          fetchImpl: fetchOf(runtime),
+          timeoutMs: timeoutOf(config, runtime),
+        }),
+        call('main/getSignalInfo', signal),
+      ]);
       return {
         source: 'yamaha',
         active: true,
@@ -139,7 +159,8 @@ export function createYamahaSource(config, runtime = {}) {
         inputId: status.inputId,
         label: status.label,
         audio: yamahaAudio(signalInfo, status.inputId),
-        nowPlaying: await playingPromise,
+        playbackState: playing?.playbackState ?? null,
+        nowPlaying: playing?.nowPlaying ?? null,
       };
     },
   };
@@ -230,15 +251,7 @@ export function createAppleTvSource(config, runtime = {}) {
         client.close();
         return { source: 'appletv', active: false };
       }
-      const base = {
-        source: 'appletv',
-        active: true,
-        selected: true,
-        label: 'APPLE TV',
-      };
-      if (!config.airplayCredentials && !config.companionCredentials) {
-        return { ...base, nowPlaying: null, mediaUnavailable: true };
-      }
+      if (!config.airplayCredentials && !config.companionCredentials) return appleTvObservation(null);
       let state = null;
       try {
         state = oneShot
@@ -248,17 +261,7 @@ export function createAppleTvSource(config, runtime = {}) {
         if (signal?.aborted) throw error;
         state = null;
       }
-      const nowPlaying = appleTvNowPlaying(state);
-      const audio = nowPlaying ? appleTvAudio(state?.audio) : null;
-      return {
-        ...base,
-        nowPlaying,
-        appleMusicPlaying: appleMusicNowPlaying(state),
-        ...(audio && { audio }),
-        mrpAudio: nowPlaying ? (state?.audio || null) : null,
-        mrpAudioChecked: Boolean(nowPlaying && state?.audioChecked),
-        mediaUnavailable: !state?.ok,
-      };
+      return appleTvObservation(state);
     },
   };
 }

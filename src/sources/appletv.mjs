@@ -148,11 +148,14 @@ export function parseAppleTvLine(line) {
   }
 }
 
-const ACTIVE_PLAYBACK_STATES = new Set(['playing', 'seeking', 'loading']);
+const PLAYBACK_STATES = new Set(['playing', 'seeking', 'loading', 'paused', 'stopped', 'idle']);
+
+export function appleTvPlaybackState(state) {
+  return state?.ok !== false && PLAYBACK_STATES.has(state?.state) ? state.state : null;
+}
 
 export function appleTvNowPlaying(atvState) {
   if (!atvState || atvState.ok === false) return null;
-  if (!ACTIVE_PLAYBACK_STATES.has(atvState.state)) return null;
   const track = atvState.track?.trim() || '';
   const artist = atvState.artist?.trim() || '';
   const album = atvState.album?.trim() || '';

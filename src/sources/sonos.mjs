@@ -3,7 +3,10 @@ import { isIP } from 'node:net';
 import { cancelBody, readBoundedBody } from '../http.mjs';
 
 const MAX_ZONE_DEPTH = 16;
-const IDLE_TRANSPORT = new Set(['PAUSED_PLAYBACK', 'STOPPED', 'NO_MEDIA_PRESENT']);
+const TRANSPORT_STATES = new Map([
+  ['PLAYING', 'playing'], ['TRANSITIONING', 'loading'], ['PAUSED_PLAYBACK', 'paused'],
+  ['STOPPED', 'stopped'], ['NO_MEDIA_PRESENT', 'idle'],
+]);
 const LOSSY_MP3 = new Set(['audio/mpeg', 'audio/mp3', 'mp3']);
 const LOSSY_AAC = new Set(['audio/aac', 'audio/aacp', 'mp4a.40.2', 'mp4a.40.5', 'mp4a.40.29', 'aac']);
 const LOSSY_OGG = new Set(['audio/ogg', 'application/ogg', 'vorbis', 'ogg']);
@@ -889,12 +892,9 @@ export async function readSonosNowPlaying({
   }
   const transportXml = await soap(targetHost, 'GetTransportInfo', timeoutMs, targetPort, { signal, maxBytes, fetchImpl });
   const transportState = xmlTag(transportXml, 'CurrentTransportState');
-  if (IDLE_TRANSPORT.has(transportState)) return null;
-  if (transportState !== 'PLAYING') {
-    throw new Error(transportState === 'TRANSITIONING'
-      ? 'Sonos GetTransportInfo: transient CurrentTransportState'
-      : 'Sonos GetTransportInfo: invalid or missing CurrentTransportState');
-  }
+  const playbackState = TRANSPORT_STATES.get(transportState);
+  if (!playbackState) throw new Error('Sonos GetTransportInfo: invalid or missing CurrentTransportState');
+  if (playbackState !== 'playing' && playbackState !== 'loading') return { playbackState };
 
   const positionXml = await soap(targetHost, 'GetPositionInfo', timeoutMs, targetPort, { signal, maxBytes, fetchImpl });
   const fields = positionFields(positionXml);
@@ -956,5 +956,5 @@ export async function readSonosNowPlaying({
     }
   }
   if (coordinatorHost) playing.coordinatorHost = coordinatorHost;
-  return playing;
+  return { ...playing, playbackState };
 }
