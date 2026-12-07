@@ -564,7 +564,7 @@ test('Apple TV keeps the format row and source across playing, paused and idle f
   const playing = appleTvNowPlaying({ ...show, state: 'playing' });
   const paused = appleTvNowPlaying({ ...show, state: 'paused' });
   assert.deepEqual(playing, { track: show.track, artist: show.artist, album: '' });
-  assert.deepEqual(paused, playing);
+  assert.equal(paused, null);
   assert.deepEqual(appleTvNowPlaying({ ...show, state: 'seeking' }), playing);
   assert.deepEqual(appleTvNowPlaying({ ...show, state: 'loading' }), playing);
   assert.equal(appleTvNowPlaying({ ...show, state: 'idle' }), null);
@@ -575,7 +575,7 @@ test('Apple TV keeps the format row and source across playing, paused and idle f
   const netflix = { ok: true, appId: 'com.netflix.Netflix', appName: 'Netflix', track: '', artist: '', album: '' };
   const netflixPlaying = appleTvNowPlaying({ ...netflix, state: 'playing' });
   assert.deepEqual(netflixPlaying, { track: 'Netflix', artist: '', album: '' });
-  assert.deepEqual(appleTvNowPlaying({ ...netflix, state: 'paused' }), netflixPlaying);
+  assert.equal(appleTvNowPlaying({ ...netflix, state: 'paused' }), null);
   assert.deepEqual(appleTvNowPlaying({ ...netflix, state: 'seeking' }), netflixPlaying);
   assert.equal(appleTvNowPlaying({ ...netflix, state: 'idle' }), null);
   assert.equal(appleTvNowPlaying({ ...netflix, state: 'stopped' }), null);
@@ -598,7 +598,7 @@ test('Apple TV keeps the format row and source across playing, paused and idle f
   const [active, stopped, appOnly, idle] = await Promise.all([
     frame(playing), frame(paused), frame(netflixPlaying), frame(null),
   ]);
-  assert.deepEqual(stopped, active);
+  assert.deepEqual(stopped, idle);
   assert.equal(await hasColorInRows(appOnly, [242, 246, 250], 2, 7), true);
   assert.equal(await hasNonBackgroundInRows(appOnly, [6, 10, 16], 9, 14), false);
   assert.equal(await hasColorInRows(idle, [148, 170, 190], 2, 7), true);
@@ -6359,6 +6359,42 @@ test('a standalone Apple TV reports MRP audio through field priority', async () 
   assert.equal(state.bitDepth, '24 BIT');
   assert.equal(state.sampleRate, '48 KHZ');
   assert.equal(state.family, 'pcm');
+  controller.close();
+});
+
+test('a paused Apple TV omits nowPlaying and stale MRP audio', async () => {
+  const controller = createDisplayController({
+    id: 'theater',
+    sources: [{ type: 'appletv', host: '10.8.8.8', airplayCredentials: 'cred' }],
+    tidbyt: { deviceId: 'theater', apiToken: 'tok', installationId: 'theater', background: 'true' },
+  }, {
+    spawnImpl() {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.pid = 43;
+      child.kill = () => {};
+      queueMicrotask(() => {
+        child.stdout.write(`${JSON.stringify({
+          ok: true,
+          appId: 'com.apple.TVMusic',
+          appName: 'Music',
+          state: 'paused',
+          track: 'So What',
+          artist: 'Miles',
+          album: 'Kind of Blue',
+          audio: { codec: 'ALAC', bitDepth: 24, sampleRate: 48000 },
+        })}\n`);
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  const state = await controller.readState({ oneShot: true });
+  assert.equal(state.nowPlaying, null);
+  assert.equal(state.codec, null);
+  assert.equal(state.bitDepth, null);
+  assert.equal(state.sampleRate, null);
   controller.close();
 });
 

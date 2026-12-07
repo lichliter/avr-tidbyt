@@ -248,14 +248,15 @@ export function createAppleTvSource(config, runtime = {}) {
         if (signal?.aborted) throw error;
         state = null;
       }
-      const audio = appleTvAudio(state?.audio);
+      const nowPlaying = appleTvNowPlaying(state);
+      const audio = nowPlaying ? appleTvAudio(state?.audio) : null;
       return {
         ...base,
-        nowPlaying: appleTvNowPlaying(state),
+        nowPlaying,
         appleMusicPlaying: appleMusicNowPlaying(state),
         ...(audio && { audio }),
-        mrpAudio: state?.audio || null,
-        mrpAudioChecked: Boolean(state?.audioChecked),
+        mrpAudio: nowPlaying ? (state?.audio || null) : null,
+        mrpAudioChecked: Boolean(nowPlaying && state?.audioChecked),
         mediaUnavailable: !state?.ok,
       };
     },

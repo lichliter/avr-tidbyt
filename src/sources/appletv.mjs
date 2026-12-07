@@ -148,7 +148,7 @@ export function parseAppleTvLine(line) {
   }
 }
 
-const ACTIVE_PLAYBACK_STATES = new Set(['playing', 'paused', 'seeking', 'loading']);
+const ACTIVE_PLAYBACK_STATES = new Set(['playing', 'seeking', 'loading']);
 
 export function appleTvNowPlaying(atvState) {
   if (!atvState || atvState.ok === false) return null;

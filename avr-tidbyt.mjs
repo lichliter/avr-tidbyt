@@ -213,15 +213,16 @@ export async function readState(lgClient, {
     });
   }
   if (appleTvState || appleTvSelected) {
+    const nowPlaying = appleTvNowPlaying(appleTvState);
     observations.push({
       source: 'appletv',
       active: true,
       selected: appleTvSelected,
       label: appleTvSelected ? 'APPLE TV' : '',
-      nowPlaying: appleTvNowPlaying(appleTvState),
+      nowPlaying,
       appleMusicPlaying: appleMusicNowPlaying(appleTvState),
-      mrpAudio: appleTvState?.audio || null,
-      mrpAudioChecked: Boolean(appleTvState?.audioChecked),
+      mrpAudio: nowPlaying ? (appleTvState?.audio || null) : null,
+      mrpAudioChecked: Boolean(nowPlaying && appleTvState?.audioChecked),
       mediaUnavailable: Boolean(appleTvSelected && !appleTvState?.ok),
     });
   }
