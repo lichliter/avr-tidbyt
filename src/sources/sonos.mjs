@@ -31,63 +31,15 @@ function isTimeout(error) {
     || /aborted due to timeout/i.test(message);
 }
 
-function entityToChar(hex, dec) {
-  const code = hex != null ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
-  if (!Number.isInteger(code) || code < 0 || code > 0x10FFFF) return null;
-  if (code >= 0xD800 && code <= 0xDBFF) return { high: code };
-  if (code >= 0xDC00 && code <= 0xDFFF) return { low: code };
-  return { char: String.fromCodePoint(code) };
-}
-
 export function decodeXml(value) {
   const source = typeof value === 'string' ? value : '';
-  if (!source) return '';
-  const re = /&(?:#x([0-9a-fA-F]+)|#(\d+)|([A-Za-z][A-Za-z0-9]+));/g;
-  const parts = [];
-  let last = 0;
-  let pendingHigh = null;
-  const flushHigh = () => {
-    if (pendingHigh == null) return;
-    parts.push(String.fromCharCode(pendingHigh));
-    pendingHigh = null;
-  };
-  for (const match of source.matchAll(re)) {
-    if (pendingHigh != null && match.index !== last) flushHigh();
-    parts.push(source.slice(last, match.index));
-    last = match.index + match[0].length;
-    const [, hex, dec, name] = match;
-    if (name) {
-      flushHigh();
-      parts.push(Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : match[0]);
-      continue;
-    }
-    const decoded = entityToChar(hex, dec);
-    if (!decoded) {
-      flushHigh();
-      parts.push(match[0]);
-      continue;
-    }
-    if (decoded.high != null) {
-      flushHigh();
-      pendingHigh = decoded.high;
-      continue;
-    }
-    if (decoded.low != null && pendingHigh != null) {
-      const point = 0x10000 + ((pendingHigh - 0xD800) << 10) + (decoded.low - 0xDC00);
-      pendingHigh = null;
-      parts.push(String.fromCodePoint(point));
-      continue;
-    }
-    flushHigh();
-    if (decoded.low != null) {
-      parts.push(String.fromCharCode(decoded.low));
-      continue;
-    }
-    parts.push(decoded.char);
-  }
-  flushHigh();
-  parts.push(source.slice(last));
-  return parts.join('');
+  if (!source.includes('&')) return source;
+  return source.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([A-Za-z][A-Za-z0-9]+));/g, (raw, hex, dec, name) => {
+    if (name) return Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : raw;
+    const code = hex == null ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+    // Adjacent UTF-16 surrogate references naturally form a pair in the result.
+    return code <= 0x10ffff ? String.fromCodePoint(code) : raw;
+  });
 }
 
 function skipXmlMarkup(source, pos) {
@@ -110,6 +62,8 @@ function skipXmlMarkup(source, pos) {
   return -1;
 }
 
+const XML_NAME = /[A-Za-z0-9:_.-]+/y;
+
 function readXmlTag(source, pos) {
   const skipped = skipXmlMarkup(source, pos);
   if (skipped !== -1) return { type: 'skip', end: skipped };
@@ -119,10 +73,11 @@ function readXmlTag(source, pos) {
     closing = true;
     cursor += 1;
   }
-  const nameStart = cursor;
-  while (cursor < source.length && /[A-Za-z0-9:_.-]/.test(source[cursor])) cursor += 1;
-  if (cursor === nameStart) return { type: 'skip', end: pos + 1 };
-  const name = source.slice(nameStart, cursor);
+  XML_NAME.lastIndex = cursor;
+  const match = XML_NAME.exec(source);
+  if (!match) return { type: 'skip', end: pos + 1 };
+  const name = match[0];
+  cursor = XML_NAME.lastIndex;
   let quote = '';
   while (cursor < source.length) {
     const ch = source[cursor];
@@ -186,6 +141,7 @@ export function extractXmlTag(xml, tag) {
 
 export function xmlTag(xml, tag) {
   const raw = extractXmlTag(xml, tag).trim();
+  if (!raw.includes('<![CDATA[')) return decodeXml(raw).trim();
   // Captured CDATA sections are literal text. Decode entities only between sections.
   return raw.split(/<!\[CDATA\[([\s\S]*?)\]\]>/)
     .map((part, i) => i % 2 === 1 ? part : decodeXml(part))
@@ -659,15 +615,13 @@ export function extractAppleMusicTrackId(trackUri) {
   } catch {
     decoded = null;
   }
+  const id = decoded == null
+    ? raw.match(APPLE_MUSIC_SONG_RAW)?.[1]
+    : decoded.match(APPLE_MUSIC_SONG_DECODED)?.[1];
+  if (!id) return null;
   const appleMusic = detectSonosService({ trackUri: raw }).service === 'APPLE MUSIC'
-    || (decoded != null && detectSonosService({ trackUri: decoded }).service === 'APPLE MUSIC');
-  if (!appleMusic) return null;
-  if (decoded != null) {
-    const id = decoded.match(APPLE_MUSIC_SONG_DECODED)?.[1];
-    return id && /^\d{1,20}$/.test(id) ? id : null;
-  }
-  const id = raw.match(APPLE_MUSIC_SONG_RAW)?.[1];
-  return id && /^\d{1,20}$/.test(id) ? id : null;
+    || (decoded != null && decoded !== raw && detectSonosService({ trackUri: decoded }).service === 'APPLE MUSIC');
+  return appleMusic ? id : null;
 }
 
 function protocolInfoOf(meta) {
@@ -709,12 +663,20 @@ function explicitProtocolAudio(protocolInfo) {
   return null;
 }
 
-export function inferSonosAudio({ meta = '', trackUri = '', service = 'SONOS', viaConnect = false } = {}) {
+function readAudioMetadata(meta) {
   const flags = parseSonosStreamFlags(xmlTag(meta, 'r:streamInfo'));
+  const explicit = explicitProtocolAudio(protocolInfoOf(meta));
+  return { flags, explicit, lossy: Boolean(explicit?.lossy || flags?.lossless === false) };
+}
+
+export function inferSonosAudio({ meta = '', ...options } = {}) {
+  return classifyAudio(readAudioMetadata(meta), options);
+}
+
+function classifyAudio({ flags, explicit }, { trackUri = '', service = 'SONOS', viaConnect = false }) {
   const bitDepth = flags?.bitDepth ?? null;
   const sampleRate = flags?.sampleRate ?? null;
   const lossless = flags?.lossless ?? null;
-  const explicit = explicitProtocolAudio(protocolInfoOf(meta));
   // An explicit lossy MIME/codec, or l:0, wins before any lossless classification.
   if (explicit?.lossy || lossless === false) {
     if (explicit?.lossy) {
@@ -753,17 +715,20 @@ function titleLooksLikeUri(track) {
   return !track || /^x-sonos|^aac:|^https?:/i.test(track);
 }
 
-function isExplicitlyLossyMeta(meta) {
-  const flags = parseSonosStreamFlags(xmlTag(meta, 'r:streamInfo'));
-  const explicit = explicitProtocolAudio(protocolInfoOf(meta));
-  return Boolean(explicit?.lossy || flags?.lossless === false);
+function positionFields(positionXml) {
+  const raw = xmlTag(positionXml, 'TrackMetaData');
+  return {
+    meta: raw === 'NOT_IMPLEMENTED' ? '' : raw,
+    trackUri: xmlTag(positionXml, 'TrackURI'),
+    mediaUri: xmlTag(positionXml, 'CurrentURI'),
+  };
 }
 
 export function parseSonosPosition(positionXml) {
-  const metaRaw = xmlTag(positionXml, 'TrackMetaData');
-  const meta = metaRaw && metaRaw !== 'NOT_IMPLEMENTED' ? metaRaw : '';
-  const trackUri = xmlTag(positionXml, 'TrackURI') || xmlTag(positionXml, 'TrackUri');
-  const mediaUri = xmlTag(positionXml, 'CurrentURI');
+  return playingFromFields(positionFields(positionXml));
+}
+
+function playingFromFields({ meta, trackUri, mediaUri }, metadata = readAudioMetadata(meta)) {
   let track = meta ? xmlTag(meta, 'dc:title') : '';
   let artist = meta ? (xmlTag(meta, 'dc:creator') || xmlTag(meta, 'r:albumArtist')) : '';
   const album = meta ? xmlTag(meta, 'upnp:album') : '';
@@ -783,13 +748,12 @@ export function parseSonosPosition(positionXml) {
     }
   }
   const detected = detectSonosService({ trackUri, mediaUri, meta });
-  const audio = inferSonosAudio({
-    meta,
+  const audio = classifyAudio(metadata, {
     trackUri: trackUri || mediaUri,
     service: detected.service,
     viaConnect: detected.viaConnect,
   });
-  const lossy = isExplicitlyLossyMeta(meta);
+  const { lossy } = metadata;
   const appleMusicTrackId = extractAppleMusicTrackId(trackUri) || extractAppleMusicTrackId(mediaUri);
   return {
     track: track || '',
@@ -933,7 +897,9 @@ export async function readSonosNowPlaying({
   }
 
   const positionXml = await soap(targetHost, 'GetPositionInfo', timeoutMs, targetPort, { signal, maxBytes, fetchImpl });
-  const playing = parseSonosPosition(positionXml);
+  const fields = positionFields(positionXml);
+  const trackAudio = readAudioMetadata(fields.meta);
+  const playing = playingFromFields(fields, trackAudio);
   const needsService = playing.service === 'SONOS';
   const needsAppleAudio = playing.service === 'APPLE MUSIC'
     && !playing.codec && !playing.bitDepth && !playing.sampleRate && !playing.lossy;
@@ -943,9 +909,7 @@ export async function readSonosNowPlaying({
       const currentUri = xmlTag(mediaXml, 'CurrentURI');
       const currentMetaRaw = xmlTag(mediaXml, 'CurrentURIMetaData');
       const currentMeta = currentMetaRaw && currentMetaRaw !== 'NOT_IMPLEMENTED' ? currentMetaRaw : '';
-      const trackMetaRaw = xmlTag(positionXml, 'TrackMetaData');
-      const trackMeta = trackMetaRaw && trackMetaRaw !== 'NOT_IMPLEMENTED' ? trackMetaRaw : '';
-      const trackUri = xmlTag(positionXml, 'TrackURI') || xmlTag(positionXml, 'TrackUri');
+      const { meta: trackMeta, trackUri } = fields;
       if (needsService) {
         const detected = detectSonosService({
           trackUri,
@@ -953,12 +917,9 @@ export async function readSonosNowPlaying({
           meta: `${trackMeta} ${currentMeta}`.trim(),
         });
         if (detected.service !== 'SONOS') {
-          const trackExplicit = explicitProtocolAudio(protocolInfoOf(trackMeta));
-          const trackFlags = parseSonosStreamFlags(xmlTag(trackMeta, 'r:streamInfo'));
-          const hasTrackAudio = Boolean(trackExplicit?.codec || trackExplicit?.lossy || trackFlags);
-          const audioMeta = hasTrackAudio ? trackMeta : (currentMeta || trackMeta);
-          const audio = inferSonosAudio({
-            meta: audioMeta,
+          const hasTrackAudio = trackAudio.explicit?.codec || trackAudio.lossy || trackAudio.flags;
+          const metadata = hasTrackAudio || !currentMeta ? trackAudio : readAudioMetadata(currentMeta);
+          const audio = classifyAudio(metadata, {
             trackUri: trackUri || currentUri,
             service: detected.service,
             viaConnect: detected.viaConnect,
@@ -969,17 +930,15 @@ export async function readSonosNowPlaying({
           playing.family = audio.family;
           playing.bitDepth = audio.bitDepth;
           playing.sampleRate = audio.sampleRate;
-          const explicitLossy = isExplicitlyLossyMeta(audioMeta)
-            || (!hasTrackAudio && isExplicitlyLossyMeta(currentMeta));
-          if (explicitLossy) playing.lossy = true;
+          if (metadata.lossy) playing.lossy = true;
           else delete playing.lossy;
           const appleMusicTrackId = extractAppleMusicTrackId(trackUri) || extractAppleMusicTrackId(currentUri);
           if (appleMusicTrackId) playing.appleMusicTrackId = appleMusicTrackId;
           else if (detected.service !== 'APPLE MUSIC') delete playing.appleMusicTrackId;
         }
       } else if (needsAppleAudio && currentMeta && currentUri && currentUri === trackUri) {
-        const audio = inferSonosAudio({
-          meta: currentMeta,
+        const metadata = readAudioMetadata(currentMeta);
+        const audio = classifyAudio(metadata, {
           trackUri,
           service: playing.service,
           viaConnect: playing.viaConnect,
@@ -990,7 +949,7 @@ export async function readSonosNowPlaying({
           playing.bitDepth = audio.bitDepth;
           playing.sampleRate = audio.sampleRate;
         }
-        if (isExplicitlyLossyMeta(currentMeta)) playing.lossy = true;
+        if (metadata.lossy) playing.lossy = true;
       }
     } catch (error) {
       if (signal?.aborted) throw error;

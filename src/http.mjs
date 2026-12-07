@@ -1,3 +1,5 @@
+import { isDataView } from 'node:util/types';
+
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 const dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
 const dataViewByteOffset = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
@@ -12,11 +14,11 @@ function toFixedByteView(value) {
     let buffer;
     let offset;
     let length;
-    try {
+    if (isDataView(value)) {
       buffer = dataViewBuffer.call(value);
       offset = dataViewByteOffset.call(value);
       length = dataViewByteLength.call(value);
-    } catch {
+    } else {
       buffer = typedArrayBuffer.call(value);
       offset = typedArrayByteOffset.call(value);
       length = typedArrayByteLength.call(value);
@@ -69,29 +71,19 @@ export async function readBoundedBody(response, maxBytes) {
   }
 
   const reader = body.getReader();
-  const chunks = [];
+  const decoder = new TextDecoder();
+  let text = '';
   let size = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      let bytes;
-      let chunk;
-      if (typeof value === 'string') {
-        bytes = Buffer.byteLength(value, 'utf8');
-        if (size + bytes > maxBytes) throw new Error(`response exceeded ${maxBytes} bytes`);
-        chunk = bytes ? Buffer.from(value, 'utf8') : null;
-      } else {
-        const view = toFixedByteView(value);
-        bytes = typedArrayByteLength.call(view);
-        if (size + bytes > maxBytes) throw new Error(`response exceeded ${maxBytes} bytes`);
-        if (bytes) {
-          chunk = Buffer.allocUnsafe(bytes);
-          chunk.set(view);
-        }
-      }
-      size += bytes;
-      if (chunk) chunks.push(chunk);
+      const stringChunk = typeof value === 'string';
+      const view = stringChunk ? null : toFixedByteView(value);
+      size += stringChunk ? Buffer.byteLength(value, 'utf8') : typedArrayByteLength.call(view);
+      if (size > maxBytes) throw new Error(`response exceeded ${maxBytes} bytes`);
+      // Consume each view before the next read can reuse its backing storage.
+      text += decoder.decode(view ?? Buffer.from(value, 'utf8'), { stream: true });
     }
   } catch (error) {
     await reader.cancel().catch(() => {});
@@ -99,7 +91,7 @@ export async function readBoundedBody(response, maxBytes) {
   } finally {
     try { reader.releaseLock(); } catch {}
   }
-  return new TextDecoder('utf-8').decode(Buffer.concat(chunks));
+  return text + decoder.decode();
 }
 
 export async function readBoundedJson(response, maxBytes) {

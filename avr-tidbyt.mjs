@@ -345,6 +345,7 @@ export async function startControllers(configs, runtime = {}, {
       controllers.push(controller);
       publishers.push(tidbytClientImpl({
         ...controller.tidbyt,
+        deduplicateFrames: true,
         timeoutMs: controller.timeoutMs,
       }));
     }

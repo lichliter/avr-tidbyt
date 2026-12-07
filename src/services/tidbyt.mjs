@@ -1,5 +1,5 @@
 import { assertTidbytApiBase, assertTidbytId, timeoutMs } from '../config.mjs';
-import { renderFrame } from '../display/frame.mjs';
+import { prepareFrame } from '../display/frame.mjs';
 import { annotateNetError, redact, requestSignal } from '../http.mjs';
 
 async function tidbytErrorDetail(body, token) {
@@ -45,14 +45,27 @@ export function tidbytClient(config) {
   const fetchImpl = explicit && config.fetchImpl ? config.fetchImpl : fetch;
   const device = `${base}/${encodeURIComponent(deviceId)}`;
 
-  return async (state, { signal } = {}) => {
+  const deduplicate = config?.deduplicateFrames === true;
+  let previous;
+
+  async function publish(state, { signal } = {}) {
     const standby = state.power === 'standby';
     const operation = standby ? 'delete' : 'push';
     const url = standby
       ? `${device}/installations/${encodeURIComponent(installation)}`
       : `${device}/push`;
     let response;
+    let frame;
     try {
+      signal?.throwIfAborted();
+      if (!standby) {
+        frame = prepareFrame(state);
+        const { title, subtitle, pixels } = frame.key;
+        if (previous && title === previous.title && subtitle === previous.subtitle
+          && pixels.equals(previous.pixels)) return;
+      }
+      // A failed request can still have reached the display. Force the next update.
+      previous = undefined;
       response = await fetchImpl(url, {
         method: standby ? 'DELETE' : 'POST',
         headers: {
@@ -63,7 +76,7 @@ export function tidbytClient(config) {
           deviceID: deviceId,
           installationID: installation,
           background: background === 'true',
-          image: (await renderFrame(state)).toString('base64'),
+          image: (await frame.encode()).toString('base64'),
         }),
         redirect: 'error',
         signal: requestSignal(requestTimeout, signal),
@@ -77,5 +90,15 @@ export function tidbytClient(config) {
       throw new Error(`Tidbyt ${operation}: HTTP ${response.status}${detail ? ` (${detail})` : ''}`);
     }
     await response.body?.cancel().catch(() => {});
+    if (deduplicate) previous = frame?.key;
+  }
+
+  if (!deduplicate) return publish;
+  // Order updates to this installation even if two callers publish together.
+  let pending = Promise.resolve();
+  return (state, options) => {
+    const result = pending.then(() => publish(state, options));
+    pending = result.catch(() => {});
+    return result;
   };
 }

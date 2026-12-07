@@ -238,6 +238,7 @@ test('Sonos XML decodes hex, decimal, named entities, and surrogate pairs', () =
   assert.equal(decodeXml('&#x1F600;'), '\u{1F600}');
   assert.equal(decodeXml('&#xD83D;&#xDE00;'), '\u{1F600}');
   assert.equal(decodeXml('&#55357;&#56832;'), '\u{1F600}');
+  assert.equal(decodeXml('&#55357;X&#56832; &unknown; &#x110000;'), '\ud83dX\ude00 &unknown; &#x110000;');
   assert.equal(decodeXml('&#x1F600;'), String.fromCodePoint(0x1F600));
 
   const soap = '<s:Envelope><TrackMetaData>'
@@ -8095,4 +8096,71 @@ test('Apple Music TrackURI without TrackMetaData audio checks same-track Current
   assert.equal(state.input, 'APPLE MUSIC');
   assert.equal(state.codec, null);
   controller.close();
+});
+
+test('start publishes visible frame changes, including marquee tails and album fallback', async () => {
+  const methods = [];
+  const config = {
+    id: 'living', sources: [],
+    tidbyt: { deviceId: 'living', apiToken: 'fixture', fetchImpl: async (_, request) => {
+      methods.push(request.method);
+      return new Response(null, { status: request.method === 'DELETE' ? 404 : 200 });
+    } },
+  };
+  const music = (track, artist, album) => ({
+    ...marqueeState(track, artist), nowPlaying: { track, artist, album },
+  });
+  await startControllers([config], {}, {
+    async run(_, { publishers: [publish] }) {
+      const first = music('The long marquee title A', 'Miles', 'One');
+      await publish(first);
+      await publish(music('The long marquee title A', 'Miles', 'Two'));
+      assert.deepEqual(methods, ['POST']);
+      await publish(music('The long marquee title B', 'Miles', 'Two'));
+      await publish(music('The long marquee title B', '', 'Two'));
+      await publish(music('The long marquee title B', '', 'Three'));
+      await publish({ ...first, mute: true });
+      await publish({ power: 'standby' });
+      await publish({ ...first, mute: true });
+      assert.deepEqual(methods, ['POST', 'POST', 'POST', 'POST', 'POST', 'DELETE', 'POST']);
+    },
+  });
+});
+
+test('Tidbyt retries an uncertain installation and keeps explicit pushes repeatable', async () => {
+  const state = marqueeState('Short title', '');
+  const calls = [];
+  const config = {
+    deviceId: 'living', apiToken: 'fixture',
+    fetchImpl: async (_, request) => {
+      calls.push(request.method);
+      return new Response(null, { status: calls.length === 2 ? 503 : 200 });
+    },
+  };
+  const publish = tidbytClient({ ...config, deduplicateFrames: true });
+  await publish(state);
+  const results = await Promise.allSettled([publish({ power: 'standby' }), publish(state), publish(state)]);
+  assert.deepEqual(results.map(result => result.status), ['rejected', 'fulfilled', 'fulfilled']);
+  assert.match(results[0].reason.message, /HTTP 503/);
+  assert.deepEqual(calls, ['POST', 'DELETE', 'POST']);
+  const once = tidbytClient(config);
+  await once(state);
+  await once(state);
+  assert.equal(calls.length, 5);
+});
+
+test('bounded text decoding handles split BOM, multibyte characters and reused DataViews', async () => {
+  const payload = Buffer.from('\uFEFFNow playing 🎵');
+  const storage = new Uint8Array(3);
+  let index = 0;
+  const body = { getReader: () => ({
+    async read() {
+      if (index === payload.length) return { done: true };
+      storage[1] = payload[index++];
+      return { value: new DataView(storage.buffer, 1, 1) };
+    },
+    releaseLock() {},
+  }) };
+  assert.equal(await readBoundedBody({ body }, payload.length), 'Now playing 🎵');
+  assert.equal(await readBoundedBody(new Response(Uint8Array.of(0xf0, 0x9f)), 2), '�');
 });

@@ -1,5 +1,3 @@
-import sharp from 'sharp';
-
 const width = 64;
 const height = 32;
 const VIEW_X = 2;
@@ -7,7 +5,7 @@ const VIEW_W = 60;
 const MAX_MARQUEE_FRAMES = 500;
 const MIN_WEBP_DELAY_MS = 11;
 const MAX_WEBP_DELAY_MS = 65535;
-const BG = [6, 10, 16];
+const BG = Buffer.from([6, 10, 16]);
 const TITLE_COLOR = [242, 246, 250];
 const ARTIST_COLOR = [160, 188, 214];
 
@@ -189,8 +187,7 @@ function blendTowardBg(color, alpha) {
   ];
 }
 
-function paintClippedText(pixels, value, offsetPx, wrapPeriod, y, color, edgeFade) {
-  const clean = normalizeText(value);
+function paintClippedText(pixels, clean, offsetPx, wrapPeriod, y, color, edgeFade) {
   if (!clean) return;
   const fullWidth = textWidth(clean);
   blit(VIEW_X - offsetPx);
@@ -200,17 +197,14 @@ function paintClippedText(pixels, value, offsetPx, wrapPeriod, y, color, edgeFad
     const viewRight = VIEW_X + VIEW_W;
     const clipLeft = origin < VIEW_X;
     const clipRight = origin + fullWidth > viewRight;
-    let cursor = origin;
-    for (const ch of clean) {
-      if (cursor + 2 < VIEW_X || cursor >= viewRight) {
-        cursor += 4;
-        continue;
-      }
-      const rows = glyphs[ch] ?? glyphs['?'];
+    const first = Math.max(0, Math.ceil((VIEW_X - origin - 2) / 4));
+    const end = Math.min(clean.length, Math.ceil((viewRight - origin) / 4));
+    for (let i = first; i < end; i++) {
+      const cursor = origin + 4 * i;
+      const rows = glyphs[clean[i]];
       for (let row = 0; row < 5; row++) {
         const bits = Number(rows[row]);
         const py = y + row;
-        if (py < 0 || py >= height) continue;
         for (let col = 0; col < 3; col++) {
           if ((bits & (4 >> col)) === 0) continue;
           const x = cursor + col;
@@ -223,7 +217,6 @@ function paintClippedText(pixels, value, offsetPx, wrapPeriod, y, color, edgeFad
           pixels[offset + 2] = rgb[2];
         }
       }
-      cursor += 4;
     }
   }
 }
@@ -387,7 +380,7 @@ export function buildMarqueePlan(rawTitle, rawSubtitle, options = {}) {
   return still(true);
 }
 
-function encodeMarquee(base, plan, edgeFade) {
+function encodeMarquee(sharp, base, plan, edgeFade) {
   const frameCount = plan.frames.length;
   if (!Number.isInteger(frameCount) || frameCount < 2 || frameCount > MAX_MARQUEE_FRAMES) {
     throw new RangeError(`marquee frame count must be an integer from 2 to ${MAX_MARQUEE_FRAMES}`);
@@ -397,23 +390,33 @@ function encodeMarquee(base, plan, edgeFade) {
     throw new RangeError(`marquee frame delay must be an integer from ${MIN_WEBP_DELAY_MS} to ${MAX_WEBP_DELAY_MS}`);
   }
   const frameBytes = width * height * 3;
-  const stacked = Buffer.alloc(frameBytes * frameCount);
+  // Each phase scrolls just one line. Draw its stationary companion once.
+  const titlePhase = Buffer.from(base);
+  paintClippedText(titlePhase, plan.subtitle, 0, 0, 9, ARTIST_COLOR, edgeFade);
+  const artistPhase = Buffer.from(base);
+  paintClippedText(artistPhase, plan.title, 0, 0, 2, TITLE_COLOR, edgeFade);
+  const stacked = Buffer.allocUnsafe(frameBytes * frameCount);
   for (let i = 0; i < frameCount; i++) {
     const slice = stacked.subarray(i * frameBytes, (i + 1) * frameBytes);
-    base.copy(slice);
     const frame = plan.frames[i];
-    paintClippedText(slice, plan.title, frame.tOff, frame.tWrap, 2, TITLE_COLOR, edgeFade);
-    paintClippedText(slice, plan.subtitle, frame.aOff, frame.aWrap, 9, ARTIST_COLOR, edgeFade);
+    if (frame.tWrap) {
+      titlePhase.copy(slice);
+      paintClippedText(slice, plan.title, frame.tOff, frame.tWrap, 2, TITLE_COLOR, edgeFade);
+    } else {
+      artistPhase.copy(slice);
+      paintClippedText(slice, plan.subtitle, frame.aOff, frame.aWrap, 9, ARTIST_COLOR, edgeFade);
+    }
   }
   return sharp(stacked, {
     raw: { width, height: height * frameCount, channels: 3, pageHeight: height },
   })
-    .webp({ lossless: true, delay: delays, loop: 0 })
+    .webp({ lossless: true, effort: 0, delay: delays, loop: 0 })
     .toBuffer();
 }
 
-export async function renderFrame(state, options = {}) {
-  const pixels = Buffer.alloc(width * height * 3);
+export function prepareFrame(state, options = {}) {
+  const pixels = Buffer.allocUnsafe(width * height * 3);
+  pixels.fill(BG);
   let marquee = null;
 
   function rect(x, y, w, h, color) {
@@ -447,7 +450,6 @@ export async function renderFrame(state, options = {}) {
     }
   }
 
-  const bg = BG;
   const white = [228, 236, 244];
   const artistColor = ARTIST_COLOR;
   const dim = [148, 170, 190];
@@ -455,8 +457,6 @@ export async function renderFrame(state, options = {}) {
   const divider = [34, 46, 60];
   const codecStyle = CODEC_COLORS[state.family] || CODEC_COLORS.other;
   const accent = codecStyle.fg;
-
-  rect(0, 0, width, height, bg);
 
   const isAppleTv = normalizeText(state.input) === 'APPLE TV';
   const videoTag = VIDEO_STYLES[state.video] ? state.video : (isAppleTv ? '?' : null);
@@ -547,9 +547,21 @@ export async function renderFrame(state, options = {}) {
     text(input, 62 - textWidth(input), 25, white);
   }
 
-  if (marquee) return encodeMarquee(pixels, marquee, options.edgeFade !== false);
+  const edgeFade = options.edgeFade !== false;
+  return {
+    // Publishing always uses the default marquee timing. For those options the
+    // two planned lines and the stationary pixels fully describe the animation.
+    key: { pixels, title: marquee?.title, subtitle: marquee?.subtitle },
+    async encode() {
+      const { default: sharp } = await import('sharp');
+      if (marquee) return encodeMarquee(sharp, pixels, marquee, edgeFade);
+      return sharp(pixels, { raw: { width, height, channels: 3 } })
+        .webp({ lossless: true, effort: 1 })
+        .toBuffer();
+    },
+  };
+}
 
-  return sharp(pixels, { raw: { width, height, channels: 3 } })
-    .webp({ lossless: true })
-    .toBuffer();
+export async function renderFrame(state, options = {}) {
+  return prepareFrame(state, options).encode();
 }
