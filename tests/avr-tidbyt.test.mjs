@@ -5148,8 +5148,8 @@ test('resolver dedupes sources and backfills audio without a mute badge', async 
       audio: { codec: 'FLAC', family: 'orange', sampleRate: '44.1 KHZ', bitDepth: '16 BIT', bitrate: null },
     },
   ]);
-  assert.equal(airplay.codec, null);
-  assert.equal(airplay.family, 'other');
+  assert.equal(airplay.codec, 'FLAC');
+  assert.equal(airplay.family, 'orange');
   assert.equal(airplay.sampleRate, '44.1 KHZ');
   assert.equal(airplay.bitDepth, '16 BIT');
   assert.equal(airplay.input, 'AIRPLAY');
@@ -8306,4 +8306,25 @@ test('bounded text decoding handles split BOM, multibyte characters and reused D
   }) };
   assert.equal(await readBoundedBody({ body }, payload.length), 'Now playing 🎵');
   assert.equal(await readBoundedBody(new Response(Uint8Array.of(0xf0, 0x9f)), 2), '�');
+});
+
+test('codec and family fall through together when the preferred codec is missing', async () => {
+  for (const codec of [null, '', '  ']) {
+    const state = await resolveDisplayState([
+      { source: 'sonos', active: true, playbackState: 'playing', audio: { codec, family: 'other' } },
+      { source: 'yamaha', active: true, powerAuthority: true,
+        audio: { codec: 'PCM', family: 'pcm', sampleRate: '48 KHZ' } },
+    ], { priority: { audioCodec: ['sonos', 'yamaha'] } });
+    assert.deepEqual([state.codec, state.family, state.sampleRate], ['PCM', 'pcm', '48 KHZ']);
+  }
+});
+
+test('Sonos URI hints use extensions and format fields, ignoring titles and unrelated parameters', () => {
+  for (const [trackUri, codec] of [
+    ['x-sonos-http:Foggy%20Day.FLAC?sid=174', 'FLAC'],
+    ['https://example.org/mp3/archive?id=ogg&title=aac', null],
+    ['https://example.org/live?format=audio%2Fogg', 'OGG'],
+    ['song?codec=alac', 'ALAC'],
+    ['song.mp3#section', 'MP3'],
+  ]) assert.equal(inferSonosAudio({ trackUri, service: 'SONOS' }).codec, codec, trackUri);
 });

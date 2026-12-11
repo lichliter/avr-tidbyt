@@ -690,21 +690,25 @@ function classifyAudio({ flags, explicit }, { trackUri = '', service = 'SONOS', 
     return { codec: null, family: 'other', bitDepth: null, sampleRate };
   }
   if (explicit?.codec) return { codec: explicit.codec, family: explicit.family, bitDepth, sampleRate };
-  const hint = String(trackUri || '').toLowerCase();
-  const has = (token) => hint.includes(token);
-  const lossyCodec = has('aac') ? 'AAC'
-    : has('mp3') ? 'MP3'
-      : (has('ogg') || has('vorbis')) ? 'OGG'
+  const [path, query] = String(trackUri || '').toLowerCase().split('#', 1)[0].split('?', 2);
+  const params = new URLSearchParams(query);
+  const format = params.get('codec') || params.get('format');
+  const extension = /\.([a-z0-9]+)$/.exec(path)?.[1];
+  const codec = format?.replace(/^audio\//, '');
+  const hint = ['aac', 'mp3', 'ogg', 'vorbis', 'alac', 'flac'].includes(codec) ? codec : extension;
+  const lossyCodec = hint === 'aac' ? 'AAC'
+    : hint === 'mp3' ? 'MP3'
+      : (hint === 'ogg' || hint === 'vorbis') ? 'OGG'
         : null;
   if (lossyCodec) return { codec: lossyCodec, family: 'orange', bitDepth: null, sampleRate };
   const bothRates = Boolean(bitDepth && sampleRate);
   const losslessMarked = lossless === true
-    || (lossless == null && (has('alac') || has('flac') || bothRates));
+    || (lossless == null && (hint === 'alac' || hint === 'flac' || bothRates));
   if (losslessMarked) {
-    if (service === 'APPLE MUSIC' || has('alac')) {
+    if (service === 'APPLE MUSIC' || hint === 'alac') {
       return { codec: 'ALAC', family: 'pcm', bitDepth, sampleRate };
     }
-    if (has('flac') || LOSSLESS_FLAC_SERVICES.has(service)) {
+    if (hint === 'flac' || LOSSLESS_FLAC_SERVICES.has(service)) {
       return { codec: 'FLAC', family: 'orange', bitDepth, sampleRate };
     }
     return { codec: 'PCM', family: 'pcm', bitDepth, sampleRate };

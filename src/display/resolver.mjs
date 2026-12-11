@@ -86,9 +86,9 @@ function sonosReportedAudio(obs) {
   return Boolean(reported?.codec || reported?.bitDepth || reported?.sampleRate);
 }
 
-function firstAudio(bySource, names) {
+function firstCodec(bySource, names) {
   for (const obs of ordered(bySource, names)) {
-    if (obs.audio && typeof obs.audio === 'object') return { audio: obs.audio, source: obs.source };
+    if (textValue(obs.audio?.codec)) return { audio: obs.audio, source: obs.source };
   }
   return null;
 }
@@ -158,7 +158,7 @@ export async function resolveDisplayState(observations, { priority, appleMusicLo
   const audioOrder = (names) => (names || []).filter(name =>
     (name !== 'appletv' || appleTvAudioActive) && (!appleMusicOwnsPlayback || attributableSource(name)));
 
-  const primaryPick = firstAudio(bySource, audioOrder(order.audioCodec));
+  const primaryPick = firstCodec(bySource, audioOrder(order.audioCodec));
   const primary = primaryPick?.audio ?? null;
   const audioSource = primaryPick?.source ?? null;
   const sample = firstField(bySource, audioOrder(order.sampleRate), 'sampleRate');
